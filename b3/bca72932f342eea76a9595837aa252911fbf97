@@ -1,0 +1,44 @@
+.github/workflows/cmake.yml
+  h_ccf8ab871ccace 381,404-409
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 57,142-143,187-188,196-202,205-206,209-214,254,262-266,382-389,488-500,508-509,512,528,530,540,564
+  h_ccf8ab871ccace 237-245,267-271,280,283,353-381,390-394,407,434-442,501-507,510-511,513,521-527,529,531-534,550,552-563,565,587,599,628-629,633-635,662,690,735
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 1-720
+  h_ccf8ab871ccace 721-772
+docs/live-snapshot.md
+  h_ccf8ab871ccace 43-56
+src/ublk/ublkd_protocol.cpp
+  h_ccf8ab871ccace 105-126
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 24,75-99,174-186,228-235,247,261,264-268
+  h_ccf8ab871ccace 18-19,151-152,165-166,169-173,215-216,223-227,236-238,248-250,269-271
+docs/live-snapshot_zh.md
+  h_ccf8ab871ccace 43-56
+src/ublk/test/pool_stress.py
+  h_ccf8ab871ccace 15-16,34
+src/ublk/test/ublk_dispatch_test.cpp
+  h_ccf8ab871ccace 372-391
+  h_ccf8ab871ccace 446-707
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 22,133-142,149-150,166-167,191-194,264-277,323,344-363,379-391,429-437,463-475,661,670,674,684,839,930-942,944-958,960-1018,1020-1021,1025-1040,1043-1054,1057-1064,1067-1080,1458-1459,1474,1541,1543-1553,1566,1568-1569,1571,1574-1576
+  h_ccf8ab871ccace 278-280,324,326,328,336,364,392-428,438,476,657,659,662,668,671,675,677,685-687,840,844-896,900,1019,1022-1024,1041-1042,1066,1081-1106,1220-1223,1258-1457,1460-1473,1475-1479,1494,1498-1501,1554-1565,1567,1570,1572-1573,1577-1582,1595,1597-1598,1600,1603-1609,1743-1744
+src/ublk/ublkd_protocol.h
+  h_ccf8ab871ccace 40,71-78
+  h_ccf8ab871ccace 79
+src/ublk/test/ublkd_http.py
+  h_ccf8ab871ccace 1-37
+src/ublk/snapshot_locks.h
+  h_ccf8ab871ccace 1-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b3bca72932f342eea76a9595837aa252911fbf97",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
