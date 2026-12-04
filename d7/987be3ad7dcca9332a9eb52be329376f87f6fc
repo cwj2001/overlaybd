@@ -1,0 +1,52 @@
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 22,133-142,149-150,166-167,191-194,264-278,332,353-372,388-444,472-484,664,666,668-669,675,681,683,689-692,858-859,863-897,903,945,947-957,959-961,963-973,975-1015,1017-1057,1060-1067,1069-1071,1074-1081,1083,1085-1103,1106-1109,1275-1350,1352-1480,1497,1561,1563-1585,1598,1600-1601,1603,1606-1607
+  h_ccf8ab871ccace 279-289,333,335,337,345,373,445-447,485,663,665,667,670,672,674,684,687-688,694-695,701-704,730-735,738,898-902,904-911,915,946,962,1016,1058-1059,1068,1084,1104-1105,1110-1123,1237-1240,1351,1481-1496,1498-1499,1514,1518-1521,1586-1597,1599,1602,1604-1605,1620,1622-1623,1625,1628-1637,1771-1772
+src/ublk/test/ublk_dispatch_test.cpp
+  h_ccf8ab871ccace 457-698
+  h_ccf8ab871ccace 19-20,26,28,30-33,343,380-401,420,699-717
+docs/live-snapshot.md
+  h_ccf8ab871ccace 43-56
+  h_ccf8ab871ccace 78,80,95
+src/ublk/test/ublkd_http.py
+  h_ccf8ab871ccace 1-37
+  h_ccf8ab871ccace 38-39
+.github/workflows/cmake.yml
+  h_ccf8ab871ccace 381,405-410
+  h_ccf8ab871ccace 402,404,411,422
+src/ublk/snapshot_locks.h
+  h_ccf8ab871ccace 1-224
+src/ublk/ublkd_protocol.h
+  h_ccf8ab871ccace 40,71-78
+  h_ccf8ab871ccace 79
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 57,142-143,187-188,196-202,205-206,209-214,237-244,254,262-271,280,283,353-392,394,407,434-441,488-513,521-531,534,540,550,552-553,555-565,587,599,628-629,633-635,662,690,735
+  h_ccf8ab871ccace 245,393,442,532-533,554
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 18-19,24,75-99,151-152,166,170-180,182-186,216,232,246,249-253
+  h_ccf8ab871ccace 153,167,181,187,217,233-235,254-256
+src/ublk/test/pool_stress.py
+  h_ccf8ab871ccace 15-16,34
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 1-615,618-766,832-833,835-840
+  h_ccf8ab871ccace 616-617,767-831,834
+docs/live-snapshot_zh.md
+  h_ccf8ab871ccace 43-56
+  h_ccf8ab871ccace 78,80,93
+docs/standalone-usage.md
+  h_ccf8ab871ccace 104,110-112
+docs/standalone-usage_zh.md
+  h_ccf8ab871ccace 88,92
+src/ublk/ublkd_protocol.cpp
+  h_ccf8ab871ccace 18,23-31,39-40,43,60-61,64-65,115-135,144-145,148,150,154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d7987be3ad7dcca9332a9eb52be329376f87f6fc",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
