@@ -400,6 +400,12 @@ jobs:
         rc=0
         sudo python3 ${{github.workspace}}/src/ublk/test/pool_stress.py \
           "$W/ublkd.sock" 8 $cfgs || rc=$?
+        if [ $rc -eq 0 ]; then
+          commit_bin=/opt/overlaybd/bin/overlaybd-commit
+          [ -x "$commit_bin" ] || commit_bin=${{github.workspace}}/build/output/overlaybd-commit
+          sudo python3 ${{github.workspace}}/src/ublk/test/snapshot_e2e.py \
+            "$W/ublkd.sock" "$W/snapshot-e2e" "$create" "$commit_bin" || rc=$?
+        fi
         # sudo runs the daemon as its child, so address the daemon by its unique
         # socket path and wait for the device nodes to disappear.
         sudo pkill -TERM -f "overlaybd-ublkd --socket-path $W/ublkd.sock" || true

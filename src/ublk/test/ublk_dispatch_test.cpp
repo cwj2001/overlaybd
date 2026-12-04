@@ -369,6 +369,26 @@ TEST(ublkd_protocol, parse_resize) {
               -1);
 }
 
+TEST(ublkd_protocol, parse_snapshot) {
+    UblkdSnapshotRequest req;
+    std::string err;
+    ASSERT_EQ(ublkd_parse_snapshot(
+                  R"({"dev_id":4,"config":"/tmp/new.json","future_field":1})", req, err),
+              0);
+    EXPECT_EQ(req.dev_id, 4);
+    EXPECT_EQ(req.config, "/tmp/new.json");
+
+    // malformed: not json / missing or negative dev_id / missing or empty config / bad types
+    EXPECT_EQ(ublkd_parse_snapshot("not json", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":-1,"config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":"4","config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4,"config":""})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4,"config":123})", req, err), -1);
+    EXPECT_FALSE(err.empty());
+}
+
 TEST(ublkd_protocol, parse_acquire) {
     UblkdAcquireRequest req;
     std::string err;

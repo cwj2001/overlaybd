@@ -40,6 +40,18 @@ The response will be in JSON format:
 }
 ```
 
+## Create Snapshot (overlaybd-ublkd)
+
+For devices managed by `overlaybd-ublkd`, send a JSON `POST /v1/snapshot` request over the daemon's Unix domain socket:
+
+```bash
+curl --unix-socket /var/run/overlaybd-ublk/ublkd.sock \
+  -X POST http://localhost/v1/snapshot \
+  -d '{"dev_id": 0, "config": "/path/to/new_config.json"}'
+```
+
+`overlaybd-ublkd` pauses new CQE reaping while draining in-flight block I/O to zero on the device's queue thread before invoking the underlying `ImageFile::create_snapshot`. Only exclusive writable devices may be snapshotted. If a filesystem is mounted on top of `/dev/ublkbN`, the caller is still responsible for freezing and flushing the filesystem to obtain a filesystem-consistent point.
+
 ## New Config Format
 
 The new config file should include the current upper layer as the last lower layer:

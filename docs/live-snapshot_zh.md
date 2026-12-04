@@ -40,6 +40,18 @@ curl -X POST "http://127.0.0.1:9862/snapshot?dev_id=123&config=/path/to/new_conf
 }
 ```
 
+## 创建快照（overlaybd-ublkd）
+
+对于由 `overlaybd-ublkd` 管理的设备，可通过守护进程的 Unix Domain Socket 发送 JSON 请求 `POST /v1/snapshot`：
+
+```bash
+curl --unix-socket /var/run/overlaybd-ublk/ublkd.sock \
+  -X POST http://localhost/v1/snapshot \
+  -d '{"dev_id": 0, "config": "/path/to/new_config.json"}'
+```
+
+`overlaybd-ublkd` 会在设备队列线程上暂停接收新的 I/O 请求并等待在途块 I/O 归零后再执行底层的 `ImageFile::create_snapshot`。仅支持独占（exclusive）可写设备。若 `/dev/ublkbN` 之上挂载了文件系统，调用方仍需先冻结并刷盘以保证文件系统级一致性。
+
 ## 新配置格式
 
 新的配置文件应将当前的 upper 层作为最后一个 lower 层包含进来：

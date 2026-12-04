@@ -136,6 +136,16 @@ public:
     // -3 = invalid request (read-only device / shrink). err says why.
     int resize(uint64_t new_size_bytes, bool resize_fs, std::string &err);
 
+    // Live snapshot (restack): seals the active writable upper layer into a
+    // read-only lower and opens a fresh upper according to new_config_path.
+    // Executed on the queue thread while inflight == 0 (with new CQE reaping
+    // paused during drain), so no concurrent I/O can race hybrid/sparse writes
+    // or LSMT restack.
+    // Returns 0 = ok; -1 = internal error; -3 = invalid request (read-only
+    // device / invalid config); -4 = busy/conflict (in-flight I/O drain timed
+    // out or previous snapshot record unresolved). err says why.
+    int snapshot(const std::string &new_config_path, std::string &err);
+
     // Hot-swap the backing image (warm pool). The queue thread is the
     // only reader of the dispatch target and runs on a single photon vcpu,
     // so the swap is performed by the queue thread itself at a moment when
@@ -179,6 +189,10 @@ private:
     // of swap_image, published to the queue thread through swap_pending_
     struct SwapRequest;
     std::atomic<SwapRequest *> swap_pending_{nullptr};
+    // live-snapshot handshake with the queue thread; owned by the caller
+    // of snapshot(), published to the queue thread through snapshot_pending_
+    struct SnapshotRequest;
+    std::atomic<SnapshotRequest *> snapshot_pending_{nullptr};
     // Wakes the queue loop when a swap is posted: the loop otherwise sleeps up
     // to a second on the ring fd, which would make a hot swap slower than
     // creating a device from scratch. Cross-thread signalling goes through the

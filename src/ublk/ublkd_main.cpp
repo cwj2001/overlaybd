@@ -54,7 +54,7 @@
 
 class UblkdServer : public photon::net::http::HTTPHandler {
 public:
-    enum class DevState { running, resizing, stopping };
+    enum class DevState { running, resizing, snapshotting, stopping };
 
     struct DevEntry {
         std::unique_ptr<UblkDevice> dev;
@@ -139,6 +139,8 @@ public:
             handle_release(body, code, msg);
         } else if (target == "/v1/resize" && req.verb() == photon::net::http::Verb::POST) {
             handle_resize(body, code, msg);
+        } else if (target == "/v1/snapshot" && req.verb() == photon::net::http::Verb::POST) {
+            handle_snapshot(body, code, msg);
         } else if (target == "/v1/list") {
             handle_list(code, msg);
         } else if (target == "/v1/pool") {
@@ -182,6 +184,8 @@ private:
         switch (state) {
         case DevState::resizing:
             return "resizing";
+        case DevState::snapshotting:
+            return "snapshotting";
         case DevState::stopping:
             return "stopping";
         default:
@@ -194,10 +198,12 @@ private:
         if (entry.state == DevState::running)
             return false;
         code = 409;
-        msg = ublkd_msg_error("device " + std::to_string(id) +
-                              (entry.state == DevState::resizing
-                                   ? " is being resized; retry"
-                                   : " is being torn down"));
+        const char *reason = (entry.state == DevState::resizing)
+                                 ? " is being resized; retry"
+                             : (entry.state == DevState::snapshotting)
+                                 ? " is being snapshotted; retry"
+                                 : " is being torn down";
+        msg = ublkd_msg_error("device " + std::to_string(id) + reason);
         return true;
     }
 
@@ -318,6 +324,42 @@ private:
             LOG_INFO("ublkd: resized dev ` to ` GB", rreq.dev_id, rreq.size_gb);
         } else {
             code = (r == -2) ? 501 : (r == -3) ? 400 : 500;
+            msg = ublkd_msg_error(err);
+        }
+    }
+
+    void handle_snapshot(const std::string &body, int &code, std::string &msg) {
+        UblkdSnapshotRequest sreq;
+        std::string err;
+        if (ublkd_parse_snapshot(body, sreq, err) != 0) {
+            code = 400;
+            msg = ublkd_msg_error(err);
+            return;
+        }
+        auto it = devices_.find(sreq.dev_id);
+        if (it == devices_.end()) {
+            code = 404;
+            msg = ublkd_msg_error("no such device: " + std::to_string(sreq.dev_id));
+            return;
+        }
+        if (it->second.mode_shared) {
+            code = 409;
+            msg = ublkd_msg_error("device " + std::to_string(sreq.dev_id) +
+                                  " is shared; snapshot applies to exclusive writable devices only");
+            return;
+        }
+        if (reject_if_busy(it->second, sreq.dev_id, code, msg))
+            return;
+        it->second.state = DevState::snapshotting;
+        DEFER(it->second.state = DevState::running);
+        int r = it->second.dev->snapshot(sreq.config, err);
+        if (r == 0) {
+            code = 200;
+            msg = ublkd_msg_ok();
+            LOG_INFO("ublkd: snapshotted dev ` using config `", sreq.dev_id,
+                     sreq.config.c_str());
+        } else {
+            code = (r == -3) ? 400 : (r == -4) ? 409 : 500;
             msg = ublkd_msg_error(err);
         }
     }

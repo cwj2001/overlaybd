@@ -150,6 +150,8 @@ struct QueueCtx {
     photon::ThreadPoolBase *pool = nullptr;
     UblkIOTarget *target = nullptr;
     uint32_t inflight = 0;
+    photon::thread *loop_th = nullptr;
+    bool wakeup_on_drain = false;
 };
 
 struct IOJob {
@@ -173,6 +175,10 @@ static void *io_worker(void *arg) {
     io_uring_submit(job->q->ring_ptr);
 
     ctx->inflight--;
+    if (ctx->inflight == 0 && ctx->wakeup_on_drain && ctx->loop_th != nullptr) {
+        ctx->wakeup_on_drain = false;
+        photon::thread_interrupt(ctx->loop_th, EINTR);
+    }
     delete job;
     return nullptr;
 }
@@ -242,6 +248,13 @@ struct UblkDevice::SwapRequest {
     bool applied = false;
 };
 
+struct UblkDevice::SnapshotRequest {
+    std::string config_path;
+    photon::semaphore done;
+    int ret = -1;
+    int err_no = 0;
+};
+
 void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *started,
                             int *init_ret) {
     auto ioengine = imgservice_->global_conf.ioEngine();
@@ -284,10 +297,12 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     started->signal(1);
 
     // waker coroutine: turns a cross-thread eventfd write into an in-vcpu
-    // interrupt of this loop, so a posted swap is picked up immediately
-    // instead of after the next ring-fd timeout (see swap_efd_ in the header)
+    // interrupt of this loop, so a posted swap or snapshot is picked up
+    // immediately instead of after the next ring-fd timeout (see swap_efd_)
     photon::thread *loop_th = photon::CURRENT;
+    ctx.loop_th = loop_th;
     bool waker_stop = false;
+    bool in_control_op = false;
     photon::semaphore waker_done;
     photon::thread_create11([&] {
         while (!waker_stop) {
@@ -295,7 +310,7 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
                 uint64_t v = 0;
                 ssize_t n = read(swap_efd_, &v, sizeof(v));
                 (void)n;
-                if (!waker_stop)
+                if (!waker_stop && !in_control_op)
                     photon::thread_interrupt(loop_th, EINTR); // same vcpu
             }
         }
@@ -303,18 +318,28 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     });
 
     while (true) {
-        int ret = photon::wait_for_fd_readable(q->ring_ptr->ring_fd, 1000UL * 1000);
-        if (ret == 0) {
-            // CQEs pending: reap without waiting; this drives handle_io_async
-            // and the internal queue state machine (STOPPING etc.)
-            ublksrv_queue_reap_events(q);
-        } else if (errno != ETIMEDOUT && errno != EINTR) {
-            // EINTR is the waker telling us a swap is pending
-            LOG_ERROR("wait on ring fd failed: `", strerror(errno));
-            break;
+        // Pause reaping new CQEs while a live snapshot is waiting to drain
+        // existing inflight I/O, so concurrent writes cannot starve restack.
+        if (snapshot_pending_.load(std::memory_order_acquire) != nullptr) {
+            if (ctx.inflight > 0) {
+                ctx.wakeup_on_drain = true;
+                photon::thread_usleep(100UL * 1000);
+                ctx.wakeup_on_drain = false;
+            }
+        } else {
+            int ret = photon::wait_for_fd_readable(q->ring_ptr->ring_fd, 1000UL * 1000);
+            if (ret == 0) {
+                // CQEs pending: reap without waiting; this drives handle_io_async
+                // and the internal queue state machine (STOPPING etc.)
+                ublksrv_queue_reap_events(q);
+            } else if (errno != ETIMEDOUT && errno != EINTR) {
+                // EINTR is the waker telling us a swap/snapshot is pending
+                LOG_ERROR("wait on ring fd failed: `", strerror(errno));
+                break;
+            }
+            // submit FETCH/COMMIT SQEs queued during the reap round
+            io_uring_submit(q->ring_ptr);
         }
-        // submit FETCH/COMMIT SQEs queued during the reap round
-        io_uring_submit(q->ring_ptr);
 
         // hot-swap point: applied by this thread only, and only while
         // no IO is in flight -- the dispatch target has no other reader
@@ -326,6 +351,23 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
             swap_pending_.store(nullptr, std::memory_order_release);
             swap->done.signal(1);
             LOG_INFO("ublk dev ` image hot-swapped", dev_id_);
+        }
+
+        // live-snapshot point: executed on this thread only while inflight == 0
+        // and no new CQEs are being reaped, guaranteeing zero concurrent I/O
+        // against hybrid/sparse writes or LSMT restack.
+        if (ctx.inflight == 0 &&
+            snapshot_pending_.load(std::memory_order_acquire) != nullptr) {
+            SnapshotRequest *snap =
+                snapshot_pending_.exchange(nullptr, std::memory_order_acq_rel);
+            if (snap != nullptr) {
+                in_control_op = true;
+                errno = 0;
+                snap->ret = file_->create_snapshot(snap->config_path.c_str());
+                snap->err_no = (snap->ret != 0) ? errno : 0;
+                in_control_op = false;
+                snap->done.signal(1);
+            }
         }
 
         if ((ublksrv_queue_state(q) & UBLKSRV_QUEUE_STOPPING) && ctx.inflight == 0)
@@ -352,7 +394,16 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
 
     LOG_INFO("ublk queue exited");
     ublksrv_queue_deinit(q);
-    queue_exited_.store(true);
+    // Mark exited BEFORE draining snapshot_pending_ so a racing snapshot()
+    // either observes queue_exited_ == true or gets signaled here.
+    queue_exited_.store(true, std::memory_order_release);
+    SnapshotRequest *snap =
+        snapshot_pending_.exchange(nullptr, std::memory_order_acq_rel);
+    if (snap != nullptr) {
+        snap->ret = -1;
+        snap->err_no = ESHUTDOWN;
+        snap->done.signal(1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +964,63 @@ int UblkDevice::resize(uint64_t new_size_bytes, bool resize_fs, std::string &err
     return 0;
 }
 
+int UblkDevice::snapshot(const std::string &new_config_path, std::string &err) {
+    if (!writable()) {
+        err = "device is read-only; snapshot applies to writable images only";
+        return -3;
+    }
+    if (queue_exited_.load(std::memory_order_acquire) || !queue_thread_.joinable()) {
+        err = "cannot snapshot a stopped device";
+        return -1;
+    }
+    SnapshotRequest req;
+    req.config_path = new_config_path;
+    SnapshotRequest *expected = nullptr;
+    if (!snapshot_pending_.compare_exchange_strong(expected, &req,
+                                                   std::memory_order_acq_rel)) {
+        err = "another snapshot is already pending";
+        return -4;
+    }
+    // Wake the queue loop immediately instead of waiting out the ring-fd timeout.
+    if (swap_efd_ >= 0) {
+        uint64_t one = 1;
+        ssize_t n = write(swap_efd_, &one, sizeof(one));
+        (void)n;
+    }
+    // Wait boundedly for in-flight I/O to drain and snapshot to complete.
+    // Retract only if the queue thread never claimed the request; once claimed,
+    // wait until completion so req stays alive on the stack.
+    if (req.done.wait(1, 5UL * 1000 * 1000) != 0) {
+        SnapshotRequest *mine = &req;
+        if (snapshot_pending_.compare_exchange_strong(mine, nullptr,
+                                                      std::memory_order_acq_rel)) {
+            err = "timed out waiting for in-flight I/O to drain; retry";
+            return -4;
+        }
+        req.done.wait(1);
+    }
+    if (req.ret != 0) {
+        if (req.err_no == EINVAL || req.err_no == ENOENT) {
+            err = "invalid snapshot config: ";
+            err += strerror(req.err_no);
+            return -3;
+        }
+        if (req.err_no == EBUSY) {
+            err = "snapshot conflict or pending recovery; retry after recovery";
+            return -4;
+        }
+        err = "image snapshot failed";
+        if (req.err_no != 0) {
+            err += ": ";
+            err += strerror(req.err_no);
+        }
+        return -1;
+    }
+    LOG_INFO("snapshotted /dev/ublkb` with config `", dev_id_,
+             new_config_path.c_str());
+    return 0;
+}
+
 uint64_t UblkDevice::dev_sectors() const {
     return image_size() >> 9;
 }
@@ -927,7 +1035,7 @@ uint32_t UblkDevice::block_size() const {
 // device instead of reusing it).
 int UblkDevice::swap_image(ImageFile *new_file, ImageFileTarget *new_target,
                            ImageFile **old_file, ImageFileTarget **old_target) {
-    if (queue_exited_.load() || !queue_thread_.joinable()) {
+    if (queue_exited_.load(std::memory_order_acquire) || !queue_thread_.joinable()) {
         LOG_ERROR("cannot swap image on a stopped device");
         return -1;
     }
