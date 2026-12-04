@@ -1,0 +1,19 @@
+src/test/image_service_test.cpp
+  h_ccf8ab871ccace 1875-1991
+src/overlaybd/lsmt/file.cpp
+  h_ccf8ab871ccace 1444-1448
+src/image_file.cpp
+  h_ccf8ab871ccace 315,323,325-327,330,336,1152,1189,1220-1224
+  h_ccf8ab871ccace 1225-1226
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "00d2663343c00d91d381033fd0e88dcb59a24305",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
