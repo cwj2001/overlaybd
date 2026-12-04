@@ -1441,6 +1441,11 @@ public:
                              upper ? static_cast<int>(upper->m_filetype) : -1);
         }
         Lock _(m_rw_mtx);
+        if (m_files.size() > static_cast<size_t>(MAX_STACK_LAYERS)) {
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "restack would exceed maximum lower layer count (` >= `)",
+                             m_files.size() - 1, MAX_STACK_LAYERS);
+        }
         if (flush_index_log() != 0)
             LOG_ERRNO_RETURN(0, -1, "flush index log before restack failed");
         photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);

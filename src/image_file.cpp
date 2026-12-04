@@ -320,8 +320,11 @@ static int validate_snapshot_config(ImageConfigNS::ImageConfig &committed,
     auto committed_lowers = committed.lowers();
     auto request_lowers = request.lowers();
     if (request_lowers.size() != committed_lowers.size() + 1)
-        LOG_ERROR_RETURN(0, -1, "new lowers count is `, expect ` (the old lowers plus the old upper).",
+        LOG_ERROR_RETURN(EINVAL, -1, "new lowers count is `, expect ` (the old lowers plus the old upper).",
                          request_lowers.size(), committed_lowers.size() + 1);
+    if (request_lowers.size() > static_cast<size_t>(LSMT::MAX_STACK_LAYERS))
+        LOG_ERROR_RETURN(EINVAL, -1, "snapshot would exceed maximum lower layer count (` > `).",
+                         request_lowers.size(), LSMT::MAX_STACK_LAYERS);
     for (size_t i = 0; i < committed_lowers.size(); i++) {
         if (!layer_config_equal(committed_lowers[i], request_lowers[i]))
             LOG_ERROR_RETURN(0, -1, "the `-th lower of the new config differs from the current one.",
@@ -1214,13 +1217,11 @@ int ImageFile::create_snapshot(const char *new_config_path) {
     auto upper_file = upper_guard.get();
     if (!upper_file)
         LOG_ERROR_RETURN(0, -1, "Open upper layer failed.");
-    if (static_cast<LSMT::RWType>(cur_rw) == LSMT::RWType::Sparse) {
-        struct stat upper_st = {};
-        if (upper_file->fstat(&upper_st) != 0 || upper_st.st_size != cur_st.st_size)
-            LOG_ERROR_RETURN(EINVAL, -1,
-                             "snapshot sparse upper size ` does not match running image size `.",
-                             upper_st.st_size, cur_st.st_size);
-    }
+    struct stat upper_st = {};
+    if (upper_file->fstat(&upper_st) != 0 || upper_st.st_size != cur_st.st_size)
+        LOG_ERROR_RETURN(EINVAL, -1,
+                         "snapshot upper size ` does not match running image size `.",
+                         upper_st.st_size, cur_st.st_size);
 
     if (((LSMT::IFileRO *)m_lower_file)->reserve_files(1) != 0)
         LOG_ERROR_RETURN(0, -1, "failed to reserve a slot for the sealed layer.");

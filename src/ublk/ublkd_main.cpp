@@ -64,6 +64,7 @@ public:
         int refcount = 1;         // meaningful when mode_shared
         bool pooled = false;      // came from the warm pool, can be recycled
         int pool_slot = -1;       // which placeholder image to swap back in
+        int image_lock_fd = -1;   // RW image exclusion lock for pooled leases
     };
 
     UblkdServer(ImageService *service, std::string cache_base)
@@ -110,6 +111,10 @@ public:
         for (auto &kv : devices_) {
             kv.second.dev->wait();
             kv.second.dev->teardown();
+            if (kv.second.image_lock_fd >= 0) {
+                close(kv.second.image_lock_fd);
+                kv.second.image_lock_fd = -1;
+            }
         }
         for (auto &p : pool_idle_) {
             p.dev->wait();
@@ -292,6 +297,10 @@ private:
         entry.dev->stop();
         entry.dev->wait();
         entry.dev->teardown();
+        if (entry.image_lock_fd >= 0) {
+            close(entry.image_lock_fd);
+            entry.image_lock_fd = -1;
+        }
         if (entry.pooled)
             free_slots_.push_back(entry.pool_slot);
         code = 200;
@@ -443,10 +452,29 @@ private:
         std::unique_ptr<UblkDevice> dev;
         bool from_pool = false;
         int pool_slot = -1;
+        int lease_lock_fd = -1;
         if (!shared && pool_low_ > 0 && !pool_idle_.empty()) {
+            // Acquire the same per-image RW exclusion lock that UblkDevice::start()
+            // takes, BEFORE opening the tenant image, so no second device (pooled,
+            // non-pooled, or CLI) can hold the same writable config concurrently.
+            int lock_r = ublk_acquire_rw_image_lock(cache_base_, areq.config, lease_lock_fd);
+            if (lock_r == -2) {
+                adds_in_flight_.erase(resolved);
+                code = 409;
+                msg = ublkd_msg_error("writable image is already acquired");
+                return;
+            }
+            if (lock_r != 0) {
+                adds_in_flight_.erase(resolved);
+                code = 500;
+                msg = ublkd_msg_error("cannot lock writable image (see daemon log)");
+                return;
+            }
             ImageFile *real = service_->create_image_file(areq.config.c_str(),
                                                          next_dev_tag());
             if (real == nullptr) {
+                if (lease_lock_fd >= 0)
+                    close(lease_lock_fd);
                 adds_in_flight_.erase(resolved);
                 code = 500;
                 msg = ublkd_msg_error("cannot open image (see daemon log)");
@@ -459,6 +487,10 @@ private:
                 pool_hits_++;
             } else {
                 delete real; // no pooled device matched; fall back to a new one
+                if (lease_lock_fd >= 0) {
+                    close(lease_lock_fd);
+                    lease_lock_fd = -1;
+                }
                 pool_misses_++;
             }
         } else if (!shared && pool_low_ > 0) {
@@ -497,6 +529,7 @@ private:
         entry.refcount = 1;
         entry.pooled = from_pool;
         entry.pool_slot = pool_slot;
+        entry.image_lock_fd = lease_lock_fd;
         if (shared)
             shared_[resolved] = id;
         code = 200;
@@ -541,8 +574,14 @@ private:
         DevEntry entry = std::move(it->second);
         devices_.erase(it);
         // last reference (or an exclusive lease): back to the pool if it came
-        // from there and can be recycled safely, otherwise tear it down
+        // from there and can be recycled safely, otherwise tear it down.
+        // Release the tenant RW image lock only after the tenant ImageFile has
+        // been swapped out / closed.
         if (entry.pooled && return_to_pool(id, entry)) {
+            if (entry.image_lock_fd >= 0) {
+                close(entry.image_lock_fd);
+                entry.image_lock_fd = -1;
+            }
             code = 200;
             msg = ublkd_msg_released(0);
             LOG_INFO("ublkd: released /dev/ublkb` back to the pool", id);
@@ -551,6 +590,10 @@ private:
         entry.dev->stop();
         entry.dev->wait();
         entry.dev->teardown();
+        if (entry.image_lock_fd >= 0) {
+            close(entry.image_lock_fd);
+            entry.image_lock_fd = -1;
+        }
         if (entry.pooled)
             free_slots_.push_back(entry.pool_slot);
         code = 200;

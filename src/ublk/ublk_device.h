@@ -69,6 +69,13 @@ int ublk_daemon_setup_cache(const std::string &cache_base,
                             const std::string &service_config_path,
                             std::string &patched_config, int &lock_fd);
 
+// Cross-process/in-process exclusion lock for writable images on the daemon
+// path (<cache_base>/<image-key>/inst0/.lock). Read-only configs need no lock
+// and return 0 with lock_fd = -1. Returns 0 = ok, -2 = already locked, -1 = error.
+int ublk_acquire_rw_image_lock(const std::string &cache_base,
+                               const std::string &image_config_path,
+                               int &lock_fd);
+
 // Kernel-view device access for del/list:
 // STOP/DEL are per-dev_id control commands that any root process may send
 // through /dev/ublk-control -- no owner process needed. Ops therefore work

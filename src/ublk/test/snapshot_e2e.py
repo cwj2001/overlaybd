@@ -15,11 +15,13 @@ Usage: snapshot_e2e.py <socket> <workdir> <overlaybd-create-bin> <overlaybd-comm
 """
 import fcntl
 import json
+import mmap
 import os
 import socket
 import subprocess
 import sys
 import threading
+import time
 
 SOCK = sys.argv[1]
 WORK = sys.argv[2]
@@ -132,6 +134,11 @@ def main():
     dev_path = resp["dev"]
 
     try:
+        # Warm-pool mutual exclusion: a second exclusive acquire of the same
+        # writable config must be rejected with 409 while held.
+        code, body = http("POST", "/v1/acquire", {"config": live_cfg, "mode": "exclusive"})
+        must(code == 409, f"duplicate exclusive acquire expected 409, got {code}: {body}")
+
         pat_a = bytes([0xA1]) * (16 * BLK)
         pat_b = bytes([0xB2]) * (8 * BLK)
         pat_c = bytes([0xC3]) * (8 * BLK)
@@ -156,30 +163,49 @@ def main():
         must(os.path.exists(s1_sealed), "sealed_1.lsmt missing after S1")
 
         # Overwrite blocks 0..7 with B and write blocks 16..23 with C in u1, then S2
-        # while a background reader exercises concurrent I/O draining on queue_loop.
+        # while a background O_DIRECT reader continuously exercises real uncached
+        # block I/O through ublkd's queue_loop (bypassing Linux page cache).
         pwrite_sync(dev_path, 0, pat_b)
         pwrite_sync(dev_path, 16 * BLK, pat_c)
 
         reader_stop = threading.Event()
+        reader_ready = threading.Event()
         reader_errors = []
+        reader_count = [0]
 
         def bg_reader():
             try:
-                fd = os.open(dev_path, os.O_RDONLY)
+                buf = mmap.mmap(-1, BLK)
+                fd = os.open(dev_path, os.O_RDONLY | os.O_DIRECT)
+                f = os.fdopen(fd, "rb", buffering=0)
                 try:
+                    blk_idx = 0
                     while not reader_stop.is_set():
-                        data = os.pread(fd, BLK, 8 * BLK)
-                        if data != pat_a[8 * BLK : 9 * BLK]:
-                            reader_errors.append("unexpected data during snapshot")
+                        # Rotate across blocks 8..15 (unchanged A tail) with O_DIRECT.
+                        off = (8 + (blk_idx % 8)) * BLK
+                        f.seek(off)
+                        n = f.readinto(buf)
+                        if n != BLK or buf[:BLK] != pat_a[off : off + BLK]:
+                            reader_errors.append(f"unexpected O_DIRECT data at off={off} n={n}")
                             return
+                        blk_idx += 1
+                        reader_count[0] = blk_idx
+                        if blk_idx >= 10:
+                            reader_ready.set()
                 finally:
-                    os.close(fd)
+                    f.close()
+                    buf.close()
             except Exception as exc:  # noqa: BLE001
                 reader_errors.append(str(exc))
+                reader_ready.set()
 
         reader = threading.Thread(target=bg_reader, daemon=True)
         reader.start()
         try:
+            must(reader_ready.wait(timeout=5), "O_DIRECT background reader did not start in time")
+            must(not reader_errors, f"concurrent O_DIRECT reader failed before S2: {reader_errors}")
+            reads_before = reader_count[0]
+
             s2_req_cfg = os.path.join(WORK, "req_s2.json")
             write_json(
                 s2_req_cfg,
@@ -195,14 +221,46 @@ def main():
             code, body = http("POST", "/v1/snapshot", {"dev_id": dev_id, "config": s2_req_cfg})
             must(code == 200, f"snapshot S2 -> {code}: {body}")
             must(os.path.exists(s2_sealed), "sealed_2.lsmt missing after S2")
+
+            # Confirm O_DIRECT reads continue advancing cleanly after restack.
+            deadline = time.monotonic() + 5.0
+            while reader_count[0] < reads_before + 10 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            must(reader_count[0] >= reads_before + 10,
+                 f"O_DIRECT reads stalled after S2 ({reads_before} -> {reader_count[0]})")
         finally:
             reader_stop.set()
             reader.join(timeout=5)
-        must(not reader_errors, f"concurrent reader failed: {reader_errors}")
+            must(not reader.is_alive(), "concurrent O_DIRECT reader did not exit cleanly")
+        must(not reader_errors, f"concurrent O_DIRECT reader failed: {reader_errors}")
 
         # Idempotent retry of already-committed S2 request must succeed cleanly.
         code, body = http("POST", "/v1/snapshot", {"dev_id": dev_id, "config": s2_req_cfg})
         must(code == 200, f"idempotent snapshot S2 -> {code}: {body}")
+
+        # Snapshot move target already existing must map EEXIST to HTTP 409 Conflict.
+        conflict_target = os.path.join(WORK, "already_exists.lsmt")
+        with open(conflict_target, "wb") as f:
+            f.write(b"occupied")
+        conflict_req_cfg = os.path.join(WORK, "req_conflict.json")
+        write_json(
+            conflict_req_cfg,
+            {
+                "lowers": [
+                    {"file": base_data},
+                    {"file": s1_sealed},
+                    {"file": s2_sealed},
+                    {"file": conflict_target},
+                ],
+                "upper": {
+                    "data": os.path.join(WORK, "u3.data"),
+                    "index": os.path.join(WORK, "u3.index"),
+                    "createIfMissing": True,
+                },
+            },
+        )
+        code, body = http("POST", "/v1/snapshot", {"dev_id": dev_id, "config": conflict_req_cfg})
+        must(code == 409, f"existing target expected 409, got {code}: {body}")
 
         # Verify live device sees B (0..7), A tail (8..15), C (16..23).
         got_live = pread_direct(dev_path, 0, 24 * BLK)

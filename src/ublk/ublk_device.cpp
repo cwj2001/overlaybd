@@ -793,10 +793,13 @@ int ublk_daemon_setup_cache(const std::string &cache_base,
 // still corrupt the upper layer. Reuse the per-image lock file
 // (<base>/<image-key>/inst0/.lock) as lock-only, no cache subdirs, so both
 // worlds exclude each other as long as they share the cache base.
-int UblkDevice::acquire_rw_image_lock(const UblkDeviceOpts &opts) {
+int ublk_acquire_rw_image_lock(const std::string &cache_base,
+                               const std::string &image_config_path,
+                               int &lock_fd) {
+    lock_fd = -1;
     char resolved[PATH_MAX];
-    if (realpath(opts.image_config_path.c_str(), resolved) == nullptr) {
-        LOG_ERROR("realpath(`) failed: `", opts.image_config_path.c_str(),
+    if (realpath(image_config_path.c_str(), resolved) == nullptr) {
+        LOG_ERROR("realpath(`) failed: `", image_config_path.c_str(),
                   strerror(errno));
         return -1;
     }
@@ -807,16 +810,23 @@ int UblkDevice::acquire_rw_image_lock(const UblkDeviceOpts &opts) {
         return 0; // read-only: shared cache, in-process locks suffice
 
     std::string base =
-        opts.cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : opts.cache_dir;
+        cache_base.empty() ? "/opt/overlaybd/ublk_cache" : cache_base;
     std::string inst0 = base + "/" + ublk_image_cache_key(resolved) + "/inst0";
-    int r = lock_dir(inst0, cache_lock_fd_);
+    int r = lock_dir(inst0, lock_fd);
     if (r == -2) {
         LOG_ERROR("writable image ` already mounted (another daemon or CLI "
                   "process holds `/.lock)",
                   resolved, inst0.c_str());
-        return -1;
+        return -2;
     }
     return r == 0 ? 0 : -1;
+}
+
+int UblkDevice::acquire_rw_image_lock(const UblkDeviceOpts &opts) {
+    return ublk_acquire_rw_image_lock(opts.cache_dir, opts.image_config_path,
+                                      cache_lock_fd_) == 0
+               ? 0
+               : -1;
 }
 
 // ---------------------------------------------------------------------------
@@ -1004,6 +1014,10 @@ int UblkDevice::snapshot(const std::string &new_config_path, std::string &err) {
             err = "invalid snapshot config: ";
             err += strerror(req.err_no);
             return -3;
+        }
+        if (req.err_no == EEXIST) {
+            err = "snapshot target path already exists";
+            return -4;
         }
         if (req.err_no == EBUSY) {
             err = "snapshot conflict or pending recovery; retry after recovery";
