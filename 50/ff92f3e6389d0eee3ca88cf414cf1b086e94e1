@@ -1,0 +1,32 @@
+.github/workflows/cmake.yml
+  h_ccf8ab871ccace 403-408
+docs/live-snapshot.md
+  h_ccf8ab871ccace 43-54
+docs/live-snapshot_zh.md
+  h_ccf8ab871ccace 43-54
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 1-274
+src/ublk/test/ublk_dispatch_test.cpp
+  h_ccf8ab871ccace 372-391
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 153-154,178-181,251-257,300-301,303,305,313,321-341,356-372,397-406,967-1023,1038
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 139-148,192-195
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 57,142-143,187-188,201-206,331-366
+src/ublk/ublkd_protocol.cpp
+  h_ccf8ab871ccace 105-126
+src/ublk/ublkd_protocol.h
+  h_ccf8ab871ccace 40,71-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "50ff92f3e6389d0eee3ca88cf414cf1b086e94e1",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
