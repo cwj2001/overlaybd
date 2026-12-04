@@ -1,0 +1,25 @@
+src/overlaybd/lsmt/file.cpp
+  h_ccf8ab871ccace 1449-1453
+  h_ccf8ab871ccace 1443-1447,1614-1620,1624-1627,1940,1943-1944
+src/test/image_service_test.cpp
+  h_ccf8ab871ccace 1875-1991,2098-2293
+  h_ccf8ab871ccace 2294-2410
+src/image_file.cpp
+  h_ccf8ab871ccace 335-366,368-370,377,384-394,399,401-403,416,420-423,426,430-442,1337,1340
+  h_ccf8ab871ccace 42,101-103,105,213-238,367,371-373,375-376,395-398,400,404,409,411-413,443-452,1239,1244-1247,1280,1284-1285,1292,1305-1332,1341-1342,1345-1351
+src/image_file.h
+  h_ccf8ab871ccace 147-150
+src/path_resolve.h
+  h_ccf8ab871ccace 1-95
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ff8c76a8fefc067cf793b3940e33d3d1a6902d92",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
