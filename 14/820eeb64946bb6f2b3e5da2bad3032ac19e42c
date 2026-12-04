@@ -1,0 +1,28 @@
+src/path_resolve.h
+  h_ccf8ab871ccace 1-95
+src/overlaybd/lsmt/file.cpp
+  h_ccf8ab871ccace 1443-1447,1449-1453,1614-1620,1624-1627
+  h_ccf8ab871ccace 1621-1623,1628-1636,1638,1933-1967,1986,1989-1990
+src/image_file.h
+  h_ccf8ab871ccace 186-189
+  h_ccf8ab871ccace 39-42,47-69,174-185
+src/image_file.cpp
+  h_ccf8ab871ccace 42,101-103,105,213-238,335-373,375-377,384-404,409,411-413,416,420-423,426,430-452,1256,1260,1287,1295,1313-1314,1317-1336,1341,1344-1346,1349-1355
+  h_ccf8ab871ccace 453-457,684-687,1232-1255,1257,1261,1290,1293-1294,1298,1302,1337-1340,1342-1343,1347-1348,1356-1361,1366,1369-1371,1374-1380,1386-1390,1433-1434
+src/test/image_service_test.cpp
+  h_ccf8ab871ccace 1875-1991,2099-2411
+  h_ccf8ab871ccace 1998,2015,2412-2610
+src/overlaybd/lsmt/file.h
+  h_ccf8ab871ccace 140-150
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "14820eeb64946bb6f2b3e5da2bad3032ac19e42c",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
