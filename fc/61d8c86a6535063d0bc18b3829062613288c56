@@ -1,0 +1,26 @@
+src/image_file.cpp
+  h_ccf8ab871ccace 323,325-327,1220-1224
+src/overlaybd/lsmt/file.cpp
+  h_ccf8ab871ccace 1444-1448
+src/test/image_service_test.cpp
+  h_ccf8ab871ccace 1875-1991
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 18,24,137-141,166-167,172,174,178-180,182,184-189,191-194,196-197,200,205-208,224-230,234-235,241-264
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 796-799,801-802,813,815,820,825-831,1018-1021
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 72-78
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 67,114-117,300-303,455,457-472,476-477,490-493,532,577-579,581-584,593-596
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fc61d8c86a6535063d0bc18b3829062613288c56",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
