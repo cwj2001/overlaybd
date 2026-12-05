@@ -1,0 +1,35 @@
+src/overlaybd/lsmt/file.cpp
+  h_ccf8ab871ccace 1458-1462,1623-1645,1647,1841-1842,1862-1863,1865-1867,1876-1884,1915-1916,1953-1987,2006,2009-2010
+  h_ccf8ab871ccace 1280-1284,1289,1292-1293,1298,1301-1304,1452-1456
+src/path_resolve.h
+  h_ccf8ab871ccace 1-97
+src/test/image_service_test.cpp
+  h_ccf8ab871ccace 1875-1991,1998,2015,2099-3217
+  h_ccf8ab871ccace 3218-3454
+src/image_file.cpp
+  h_ccf8ab871ccace 41,100-102,104,152-213,267-292,353-354,361-365,368-373,376,393-417,420-459,465-503,505-507,514-534,539,541-543,546,550-553,556,560-595,633,859-865,867-871,979-981,1007-1008,1137-1138,1149-1154,1173-1177,1190-1194,1228-1230,1232-1233,1238,1241-1244,1450-1475,1478-1479,1505,1508,1511-1513,1520,1524,1535-1536,1539-1607,1612-1615,1618-1620,1623-1647,1653-1698,1736,1742-1743
+  h_ccf8ab871ccace 366-367,374-375,418-419,596-632,1307-1311,1514-1517
+src/overlaybd/lsmt/file.h
+  h_ccf8ab871ccace 140-150
+src/overlaybd/config_util.h
+  h_ccf8ab871ccace 25,69-72,143-144
+src/image_file.h
+  h_ccf8ab871ccace 39-41,46-59,164-198
+src/config.h
+  h_ccf8ab871ccace 143-166
+src/image_service.cpp
+  h_ccf8ab871ccace 571-573,619-636
+src/image_service.h
+  h_ccf8ab871ccace 60-62,77-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23be53f0130555e343b81dc7b5222d3f1fb8fc2c",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
