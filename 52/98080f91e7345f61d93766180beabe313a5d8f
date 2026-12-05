@@ -1,0 +1,52 @@
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 1-1452
+src/ublk/test/ublk_dispatch_test.cpp
+  h_ccf8ab871ccace 19-20,26,28,30-35,291-310,367,404-421,423-427,448,485-772
+  h_ccf8ab871ccace 311-312,422,428-429,773-774
+.github/workflows/cmake.yml
+  h_ccf8ab871ccace 352,381,402,404-411,422
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 22,133-152,159-160,176-177,201-204,271-272,274-297,300-309,352-353,355,357,365,373-393,396,398-509,536-557,735-773,777-784,786,788-789,795,797-798,801-802,804-805,829-835,839,841,879-883,885-887,889-890,926-928,966-970,974-1025,1031,1055-1067,1069-1073,1076-1082,1084-1095,1097-1207,1209-1219,1221-1653,1655-1675,1677-1679,1793-1795,1831-2057,2072,2076-2077,2080-2081,2083-2085,2089-2096,2105-2111,2115-2119,2122-2127,2129,2136,2141-2162,2174-2185,2187-2189,2191-2204,2343-2347,2359-2373,2377-2381,2383,2386
+  h_ccf8ab871ccace 774-775,1026-1027,1074-1075,1654,1676,1796,2078-2079,2097,2128,2382,2384-2385
+docs/standalone-usage_zh.md
+  h_ccf8ab871ccace 88,92
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 57,142-143,187-188,196-202,205-206,209-214,227-228,245,248-249,251,253-262,271,274,344-383,385,398,470-504,506-523,526,529,535,545,547-554,556-560,582,594,623-624,628-630,657-659,687,716-718,720-726,741-742,913-915
+  h_ccf8ab871ccace 384,555,719
+src/ublk/test/pool_stress.py
+  h_ccf8ab871ccace 15-16,34
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 18-19,24,28-29,31,78-128,180-182,186,195-196,199-210,212-224,267-275,281,284-293
+  h_ccf8ab871ccace 211
+docs/live-snapshot_zh.md
+  h_ccf8ab871ccace 43-56,78,80,84,86,92,94
+src/ublk/ublkd_protocol.cpp
+  h_ccf8ab871ccace 18,23-37,41,43-48,50-51,54,71-72,75-76,83,96,120-132,134,141,143-144,147,149,153
+  h_ccf8ab871ccace 49,133,135-137
+src/ublk/snapshot_locks.h
+  h_ccf8ab871ccace 1-283
+src/ublk/config_patch.h
+  h_ccf8ab871ccace 22-25
+src/ublk/config_patch.cpp
+  h_ccf8ab871ccace 82-87
+src/ublk/test/ublkd_http.py
+  h_ccf8ab871ccace 1-52
+docs/standalone-usage.md
+  h_ccf8ab871ccace 104,110-112
+src/ublk/ublkd_protocol.h
+  h_ccf8ab871ccace 40,71-78
+  h_ccf8ab871ccace 79
+docs/live-snapshot.md
+  h_ccf8ab871ccace 43-56,78,80,86,88,94,96
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5298080f91e7345f61d93766180beabe313a5d8f",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
