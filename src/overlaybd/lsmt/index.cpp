@@ -731,6 +731,26 @@ public:
         mapping.insert(it, m);
     }
 
+    void truncate(uint64_t end_block) {
+        auto it = (end_block >= Segment::MAX_OFFSET)
+                      ? (mapping.empty() ? mapping.end() : prev(mapping.end()))
+                      : lower_bound(end_block);
+        if (it != mapping.end() && it->end() <= end_block)
+            return;
+        if (it != mapping.end() && it->offset < end_block) {
+            alloc_blk -= *it;
+            SegmentMapping head = *it;
+            head.backward_end_to(end_block);
+            alloc_blk += head;
+            it = mapping.erase(it);
+            mapping.insert(it, head);
+        }
+        while (it != mapping.end()) {
+            alloc_blk -= *it;
+            it = mapping.erase(it);
+        }
+    }
+
     virtual size_t lookup(Segment s, /* OUT */ SegmentMapping *pm, size_t n) const override {
         if (s.length == 0)
             return 0;
@@ -819,6 +839,7 @@ public:
         m_index0 = index0;
         m_backing_index = const_cast<Index *>(index);
         mapping = index0->mapping;
+        alloc_blk.m_alloc.store(index0->block_count(), memory_order_relaxed);
         m_ownership = ownership;
 
         for (auto &x : mapping)
@@ -985,6 +1006,7 @@ public:
         }
         m_backing_index = (Index *)prepared;
         mapping.clear();
+        alloc_blk.m_alloc.store(0, memory_order_relaxed);
         LOG_INFO("rebuild backing index done. {count: `}", m_backing_index->size());
     }
 
@@ -1036,7 +1058,16 @@ static bool verify_mapping_moffset(const SegmentMapping *pmappings, size_t n,
 IMemoryIndex0 *create_memory_index0(const SegmentMapping *pmappings, size_t n,
                                     uint64_t moffset_begin, uint64_t moffset_end) {
     auto ok = verify_mapping_moffset(pmappings, n, moffset_begin, moffset_end);
-    return ok ? new Index0(pmappings, n) : nullptr;
+    if (!ok) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    return new Index0(pmappings, n);
+}
+
+void truncate_memory_index0(IMemoryIndex0 *idx, uint64_t end_block) {
+    if (auto *idx0 = dynamic_cast<Index0 *>(idx))
+        idx0->truncate(end_block);
 }
 
 IMemoryIndex *create_memory_index(const SegmentMapping *pmappings, size_t n, uint64_t moffset_begin,
@@ -1144,7 +1175,7 @@ size_t compress_raw_index(SegmentMapping *mapping, size_t n) {
     for (j = 1, i = 0; j < n; ++j)
         if (mapping[i].end() == mapping[j].offset && mapping[i].mend() == mapping[j].moffset &&
             (!(mapping[i].zeroed ^ mapping[j].zeroed)) && mapping[i].tag == mapping[j].tag &&
-            (uint64_t)(mapping[i].length + mapping[j].length) < SegmentMapping::MAX_LENGTH) {
+            (uint64_t)(mapping[i].length + mapping[j].length) <= SegmentMapping::MAX_LENGTH) {
             mapping[i].length += mapping[j].length;
         } else {
             mapping[++i] = mapping[j];
@@ -1163,7 +1194,7 @@ size_t compress_raw_index_predict(const SegmentMapping *mapping, size_t n) {
     for (j = 1, i = 0; j < n; ++j)
         if (m.end() == mapping[j].offset && m.tag == mapping[j].tag &&
             m.zeroed == mapping[j].zeroed &&
-            (uint64_t)(m.length + mapping[j].length) < SegmentMapping::MAX_LENGTH) {
+            (uint64_t)(m.length + mapping[j].length) <= SegmentMapping::MAX_LENGTH) {
             m.length += mapping[j].length;
         } else {
             m = mapping[j];

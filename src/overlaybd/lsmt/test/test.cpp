@@ -2081,6 +2081,335 @@ TEST_F(WarpFileTest, commit_with_uuid) {
     EXPECT_EQ(uu, uu_commit);
 }
 
+TEST(LsmtHarden, SparseUpdateVsizeAndShortWriteHandling) {
+    class FaultFile : public photon::fs::ForwardFile_Ownership {
+    public:
+        bool fail_extend_truncate = false;
+        bool partial_header_once = false;
+        int short_write_on_call = 0;
+        int write_calls = 0;
+        bool short_pwrite_index_once = false;
+        int pwrite_index_hits = 0;
+        explicit FaultFile(IFile *f) : photon::fs::ForwardFile_Ownership(f, true) {}
+        int ftruncate(off_t length) override {
+            if (fail_extend_truncate && length > (off_t)(4UL << 20) + ALIGNMENT4K) {
+                errno = ENOSPC;
+                return -1;
+            }
+            return m_file->ftruncate(length);
+        }
+        ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+            if (partial_header_once && offset == 0 && count == ALIGNMENT4K) {
+                partial_header_once = false;
+                // Write first 512B (which includes virtual_size at offset 48)
+                // and return a short count so update_header_vsize must restore
+                // the original 4 KiB header.
+                return m_file->pwrite(buf, 512, 0);
+            }
+            if (short_pwrite_index_once && offset >= ALIGNMENT4K && count > 0) {
+                short_pwrite_index_once = false;
+                ++pwrite_index_hits;
+                return m_file->pwrite(buf, count / 2, offset);
+            }
+            return m_file->pwrite(buf, count, offset);
+        }
+        ssize_t write(const void *buf, size_t count) override {
+            ++write_calls;
+            if (short_write_on_call > 0 && write_calls == short_write_on_call) {
+                return m_file->write(buf, count / 2);
+            }
+            return m_file->write(buf, count);
+        }
+    };
+
+    auto lfs = new_localfs_adaptor("/tmp");
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string sp_d = "lsmt_harden_sp_" + tag + ".data";
+    const std::string sp_i = "lsmt_harden_sp_" + tag + ".index";
+    const std::string app_d = "lsmt_harden_app_" + tag + ".data";
+    const std::string app_i = "lsmt_harden_app_" + tag + ".index";
+    const std::string wf_m = "lsmt_harden_wf_" + tag + ".meta";
+    const std::string wf_i = "lsmt_harden_wf_" + tag + ".index";
+    const std::string out_c = "lsmt_harden_out_" + tag + ".commit";
+    auto cleanup = [&]() {
+        for (const auto &n : {sp_d, sp_i, app_d, app_i, wf_m, wf_i, out_c})
+            lfs->unlink(n.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    // 1. Sparse update_vsize: ENOSPC on extend, partial 512B header write on
+    //    grow AND shrink, and mapping truncation after shrink + commit.
+    {
+        auto raw_d = lfs->open(sp_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto raw_i = lfs->open(sp_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(raw_d, nullptr);
+        ASSERT_NE(raw_i, nullptr);
+        auto fault_d = new FaultFile(raw_d);
+        LayerInfo args(fault_d, raw_i);
+        args.virtual_size = 4UL << 20;
+        args.rw_type = RWType::Sparse;
+        auto rw = create_file_rw(args, true);
+        ASSERT_NE(rw, nullptr);
+        DEFER(delete rw);
+
+        // Extend fails -> header, vsize, and underlying EOF stay 4 MiB.
+        fault_d->fail_extend_truncate = true;
+        errno = 0;
+        EXPECT_EQ(rw->update_vsize(8UL << 20), -1);
+        EXPECT_EQ(errno, ENOSPC);
+        fault_d->fail_extend_truncate = false;
+
+        // Partial 512B header write during grow -> EIO, header restored & EOF rolled back.
+        fault_d->partial_header_once = true;
+        errno = 0;
+        EXPECT_EQ(rw->update_vsize(8UL << 20), -1);
+        EXPECT_EQ(errno, EIO);
+        struct stat raw_st = {};
+        ASSERT_EQ(raw_d->fstat(&raw_st), 0);
+        EXPECT_EQ(static_cast<uint64_t>(raw_st.st_size), (4UL << 20) + ALIGNMENT4K);
+
+        // Partial 512B header write during shrink -> EIO, header restored to 4 MiB.
+        fault_d->partial_header_once = true;
+        errno = 0;
+        EXPECT_EQ(rw->update_vsize(2UL << 20), -1);
+        EXPECT_EQ(errno, EIO);
+
+        struct stat st = {};
+        ASSERT_EQ(rw->fstat(&st), 0);
+        EXPECT_EQ(static_cast<uint64_t>(st.st_size), 4UL << 20);
+        ASSERT_EQ(raw_d->fstat(&raw_st), 0);
+        EXPECT_EQ(static_cast<uint64_t>(raw_st.st_size), (4UL << 20) + ALIGNMENT4K);
+    }
+
+    // Reopen persisted sparse file and confirm on-disk virtual_size stayed 4 MiB,
+    // then write straddling + past 2 MiB, shrink to 2 MiB, and verify commit succeeds.
+    {
+        auto fd = lfs->open(sp_d.c_str(), O_RDWR);
+        auto fi = lfs->open(sp_i.c_str(), O_RDWR);
+        ASSERT_NE(fd, nullptr);
+        ASSERT_NE(fi, nullptr);
+        auto rw = open_file_rw(fd, fi, true);
+        ASSERT_NE(rw, nullptr);
+        DEFER(delete rw);
+        struct stat st = {};
+        ASSERT_EQ(rw->fstat(&st), 0);
+        EXPECT_EQ(static_cast<uint64_t>(st.st_size), 4UL << 20);
+
+        char blk[ALIGNMENT4K * 2];
+        memset(blk, 'S', sizeof(blk));
+        ASSERT_EQ(rw->pwrite(blk, ALIGNMENT4K, 0), ALIGNMENT4K);
+        // Straddle the 2 MiB shrink boundary AND write strictly past it.
+        ASSERT_EQ(rw->pwrite(blk, ALIGNMENT4K * 2, (2UL << 20) - ALIGNMENT4K),
+                  ALIGNMENT4K * 2);
+        ASSERT_EQ(rw->pwrite(blk, ALIGNMENT4K, (2UL << 20) + 2 * ALIGNMENT4K), ALIGNMENT4K);
+        ASSERT_EQ(rw->update_vsize(2UL << 20), 0);
+
+        auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(out_f, nullptr);
+        DEFER(delete out_f);
+        CommitArgs cargs(out_f);
+        EXPECT_EQ(rw->commit(cargs), 0);
+
+        auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+        ASSERT_NE(ro_f, nullptr);
+        auto ro = open_file_ro(ro_f, true);
+        ASSERT_NE(ro, nullptr);
+        DEFER(delete ro);
+        ASSERT_EQ(ro->fstat(&st), 0);
+        EXPECT_EQ(static_cast<uint64_t>(st.st_size), 2UL << 20);
+        char rbuf[ALIGNMENT4K] = {};
+        ASSERT_EQ(ro->pread(rbuf, ALIGNMENT4K, (2UL << 20) - ALIGNMENT4K), ALIGNMENT4K);
+        EXPECT_EQ(memcmp(rbuf, blk, ALIGNMENT4K), 0);
+    }
+
+    // 2. Short writes on compact() payload (write #2), index block (write #3),
+    //    trailer (write #4), and close_seal() index pwrite must all return -1 (EIO).
+    {
+        auto raw_d = lfs->open(app_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto raw_i = lfs->open(app_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(raw_d, nullptr);
+        ASSERT_NE(raw_i, nullptr);
+        auto fault_d = new FaultFile(raw_d);
+        LayerInfo args(fault_d, raw_i);
+        args.virtual_size = 4UL << 20;
+        auto rw = create_file_rw(args, true);
+        ASSERT_NE(rw, nullptr);
+        DEFER(delete rw);
+        char block[ALIGNMENT4K] = {'Z'};
+        ASSERT_EQ(rw->pwrite(block, ALIGNMENT4K, 0), ALIGNMENT4K);
+
+        // write #1 = header, #2 = payload, #3 = compacted index, #4 = trailer
+        for (int fail_call : {2, 3, 4}) {
+            auto raw_out = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out, nullptr);
+            FaultFile fault_out(raw_out);
+            fault_out.short_write_on_call = fail_call;
+            CommitArgs cargs(&fault_out);
+            errno = 0;
+            EXPECT_EQ(rw->commit(cargs), -1) << "fail_call=" << fail_call;
+            EXPECT_EQ(errno, EIO) << "fail_call=" << fail_call;
+            EXPECT_EQ(fault_out.write_calls, fail_call) << "fail_call=" << fail_call;
+        }
+
+        // close_seal() one-shot unaligned short pwrite on index block -> -1 / EIO,
+        // and EOF must be rolled back so a subsequent append reads back intact.
+        fault_d->short_pwrite_index_once = true;
+        errno = 0;
+        EXPECT_EQ(rw->close_seal(), -1);
+        EXPECT_EQ(errno, EIO);
+        EXPECT_EQ(fault_d->pwrite_index_hits, 1);
+
+        char next_blk[ALIGNMENT4K];
+        memset(next_blk, 'A', sizeof(next_blk));
+        ASSERT_EQ(rw->pwrite(next_blk, ALIGNMENT4K, ALIGNMENT4K), ALIGNMENT4K);
+        char read_blk[ALIGNMENT4K] = {};
+        ASSERT_EQ(rw->pread(read_blk, ALIGNMENT4K, ALIGNMENT4K), ALIGNMENT4K);
+        EXPECT_EQ(memcmp(read_blk, next_blk, ALIGNMENT4K), 0);
+    }
+
+    // 3. Warpfile commit() must report short writes on payload, index, and trailer.
+    {
+        auto fmeta = lfs->open(wf_m.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto findex = lfs->open(wf_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(fmeta, nullptr);
+        ASSERT_NE(findex, nullptr);
+        WarpFileArgs wargs(findex, fmeta, nullptr);
+        wargs.virtual_size = 4UL << 20;
+        auto wf = create_warpfile(wargs, true);
+        ASSERT_NE(wf, nullptr);
+        DEFER(delete wf);
+        char block[ALIGNMENT4K] = {'W'};
+        ASSERT_EQ(wf->pwrite(block, ALIGNMENT4K, 0), ALIGNMENT4K);
+
+        // write #1 = header, #2 = payload, #3 = index, #4 = trailer
+        for (int fail_call : {2, 3, 4}) {
+            auto raw_out = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out, nullptr);
+            FaultFile fault_out(raw_out);
+            fault_out.short_write_on_call = fail_call;
+            CommitArgs cargs(&fault_out);
+            errno = 0;
+            EXPECT_EQ(wf->commit(cargs), -1) << "warp fail_call=" << fail_call;
+            EXPECT_EQ(errno, EIO) << "warp fail_call=" << fail_call;
+            EXPECT_EQ(fault_out.write_calls, fail_call) << "warp fail_call=" << fail_call;
+        }
+    }
+}
+
+TEST(LsmtHarden, CorruptIndexAndWarpfileNullSafety) {
+    auto lfs = new_localfs_adaptor("/tmp");
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string d_name = "lsmt_corrupt_" + tag + ".data";
+    const std::string i_name = "lsmt_corrupt_" + tag + ".index";
+    auto cleanup = [&]() {
+        lfs->unlink(d_name.c_str());
+        lfs->unlink(i_name.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    // Create valid append RW pair, then append 7 unaligned bytes to index.
+    {
+        auto fd = lfs->open(d_name.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto fi = lfs->open(i_name.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(fd, nullptr);
+        ASSERT_NE(fi, nullptr);
+        LayerInfo args(fd, fi);
+        args.virtual_size = 4UL << 20;
+        auto rw = create_file_rw(args, true);
+        ASSERT_NE(rw, nullptr);
+        delete rw;
+    }
+    {
+        auto fi = lfs->open(i_name.c_str(), O_RDWR);
+        ASSERT_NE(fi, nullptr);
+        ASSERT_EQ(fi->pwrite("1234567", 7, ALIGNMENT4K), 7);
+        delete fi;
+    }
+    {
+        auto fd = lfs->open(d_name.c_str(), O_RDWR);
+        auto fi = lfs->open(i_name.c_str(), O_RDWR);
+        ASSERT_NE(fd, nullptr);
+        ASSERT_NE(fi, nullptr);
+        errno = 0;
+        EXPECT_EQ(open_file_rw(fd, fi, false), nullptr);
+        EXPECT_EQ(errno, EINVAL);
+        errno = 0;
+        EXPECT_EQ(open_warpfile_rw(fi, fd, nullptr, false), nullptr);
+        EXPECT_EQ(errno, EINVAL);
+        delete fd;
+        delete fi;
+    }
+}
+
+TEST(LsmtHarden, RestackRejectsNonEmptyUpperAndCompressExactMaxLength) {
+    auto lfs = new_localfs_adaptor("/tmp");
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string b_d = "lsmt_rs_base_" + tag + ".data";
+    const std::string b_i = "lsmt_rs_base_" + tag + ".index";
+    const std::string u0_d = "lsmt_rs_u0_" + tag + ".data";
+    const std::string u0_i = "lsmt_rs_u0_" + tag + ".index";
+    const std::string u1_d = "lsmt_rs_u1_" + tag + ".data";
+    const std::string u1_i = "lsmt_rs_u1_" + tag + ".index";
+    auto cleanup = [&]() {
+        for (const auto &n : {b_d, b_i, u0_d, u0_i, u1_d, u1_i})
+            lfs->unlink(n.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    auto make_rw = [&](const std::string &dn, const std::string &in) -> IFileRW * {
+        auto fd = lfs->open(dn.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto fi = lfs->open(in.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        LayerInfo args(fd, fi);
+        args.virtual_size = 4UL << 20;
+        return create_file_rw(args, true);
+    };
+
+    auto base_rw = make_rw(b_d, b_i);
+    ASSERT_NE(base_rw, nullptr);
+    ASSERT_EQ(base_rw->close_seal(), 0);
+    delete base_rw;
+
+    auto base_ro_fd = lfs->open(b_d.c_str(), O_RDONLY);
+    ASSERT_NE(base_ro_fd, nullptr);
+    auto lower = open_file_ro(base_ro_fd, true);
+    ASSERT_NE(lower, nullptr);
+    auto u0 = make_rw(u0_d, u0_i);
+    ASSERT_NE(u0, nullptr);
+    auto stacked = stack_files(u0, lower, true, true);
+    ASSERT_NE(stacked, nullptr);
+    DEFER(delete stacked);
+
+    auto u1 = make_rw(u1_d, u1_i);
+    ASSERT_NE(u1, nullptr);
+    DEFER(delete u1);
+    char block[ALIGNMENT4K] = {'X'};
+    ASSERT_EQ(u1->pwrite(block, ALIGNMENT4K, 0), ALIGNMENT4K);
+    errno = 0;
+    EXPECT_EQ(stacked->restack(u1, []() { return 0; }), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    // Exact MAX_LENGTH compression boundary
+    const uint32_t max_len = SegmentMapping::MAX_LENGTH;
+    SegmentMapping segs[2];
+    segs[0] = SegmentMapping(0, 100, 16);
+    segs[1] = SegmentMapping(100, max_len - 100, 116);
+    EXPECT_EQ(compress_raw_index_predict(segs, 2), 1u);
+    EXPECT_EQ(compress_raw_index(segs, 2), 1u);
+    EXPECT_EQ(segs[0].length, max_len);
+}
+
 int main(int argc, char **argv) {
 
     auto seed = 154574045;
