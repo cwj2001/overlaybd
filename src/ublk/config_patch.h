@@ -19,8 +19,10 @@
 
 // Rewrite every cache directory in a service config JSON to live under
 // cache_dir (registry cache -> <cache_dir>/registry_cache, gzip cache ->
-// <cache_dir>/gzip_cache). Pure string -> string transformation, kept apart
-// from ublk_device.cpp so it is unit-testable without photon/ImageService.
+// <cache_dir>/gzip_cache) and disable the legacy TCMU serviceConfig HTTP
+// endpoint (ublk live snapshots must go through UblkDevice::snapshot()).
+// Pure string -> string transformation, kept apart from ublk_device.cpp so it
+// is unit-testable without photon/ImageService.
 //
 // Returns 0 on success with the serialized result in out_json, -1 if
 // base_json is not a valid JSON object.

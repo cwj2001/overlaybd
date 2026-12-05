@@ -15,23 +15,43 @@
 */
 #include "ublkd_protocol.h"
 
+#include <cstring>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
-int ublkd_parse_add(const std::string &body, UblkdAddRequest &req, std::string &err) {
-    rapidjson::Document doc;
+static bool is_valid_json_string(const rapidjson::Value &v, bool require_non_empty) {
+    if (!v.IsString())
+        return false;
+    size_t len = v.GetStringLength();
+    if (require_non_empty && len == 0)
+        return false;
+    return ::memchr(v.GetString(), '\0', len) == nullptr;
+}
+
+static bool parse_json_object(const std::string &body, rapidjson::Document &doc,
+                              std::string &err) {
+    if (body.find('\0') != std::string::npos) {
+        err = "request body contains embedded NUL byte";
+        return false;
+    }
     doc.Parse(body.c_str());
     if (doc.HasParseError() || !doc.IsObject()) {
         err = "request body is not a JSON object";
+        return false;
+    }
+    return true;
+}
+
+int ublkd_parse_add(const std::string &body, UblkdAddRequest &req, std::string &err) {
+    rapidjson::Document doc;
+    if (!parse_json_object(body, doc, err))
+        return -1;
+    if (!doc.HasMember("config") || !is_valid_json_string(doc["config"], true)) {
+        err = "missing or invalid field: config";
         return -1;
     }
-    if (!doc.HasMember("config") || !doc["config"].IsString() ||
-        doc["config"].GetStringLength() == 0) {
-        err = "missing required field: config";
-        return -1;
-    }
-    req.config = doc["config"].GetString();
+    req.config.assign(doc["config"].GetString(), doc["config"].GetStringLength());
     if (doc.HasMember("dev_id")) {
         if (!doc["dev_id"].IsInt()) {
             err = "dev_id must be an integer";
@@ -48,22 +68,20 @@ int ublkd_parse_add(const std::string &body, UblkdAddRequest &req, std::string &
         req.queue_depth = doc["queue_depth"].GetInt();
     }
     if (doc.HasMember("instance_id")) {
-        if (!doc["instance_id"].IsString()) {
-            err = "instance_id must be a string";
+        if (!is_valid_json_string(doc["instance_id"], false)) {
+            err = "instance_id must be a valid string";
             return -1;
         }
-        req.instance_id = doc["instance_id"].GetString();
+        req.instance_id.assign(doc["instance_id"].GetString(),
+                               doc["instance_id"].GetStringLength());
     }
     return 0;
 }
 
 int ublkd_parse_del(const std::string &body, int &dev_id, std::string &err) {
     rapidjson::Document doc;
-    doc.Parse(body.c_str());
-    if (doc.HasParseError() || !doc.IsObject()) {
-        err = "request body is not a JSON object";
+    if (!parse_json_object(body, doc, err))
         return -1;
-    }
     if (!doc.HasMember("dev_id") || !doc["dev_id"].IsInt() || doc["dev_id"].GetInt() < 0) {
         err = "missing or invalid field: dev_id";
         return -1;
@@ -75,11 +93,8 @@ int ublkd_parse_del(const std::string &body, int &dev_id, std::string &err) {
 int ublkd_parse_resize(const std::string &body, UblkdResizeRequest &req,
                        std::string &err) {
     rapidjson::Document doc;
-    doc.Parse(body.c_str());
-    if (doc.HasParseError() || !doc.IsObject()) {
-        err = "request body is not a JSON object";
+    if (!parse_json_object(body, doc, err))
         return -1;
-    }
     if (!doc.HasMember("dev_id") || !doc["dev_id"].IsInt() || doc["dev_id"].GetInt() < 0) {
         err = "missing or invalid field: dev_id";
         return -1;
@@ -102,26 +117,40 @@ int ublkd_parse_resize(const std::string &body, UblkdResizeRequest &req,
     return 0;
 }
 
+int ublkd_parse_snapshot(const std::string &body, UblkdSnapshotRequest &req,
+                         std::string &err) {
+    rapidjson::Document doc;
+    if (!parse_json_object(body, doc, err))
+        return -1;
+    if (!doc.HasMember("dev_id") || !doc["dev_id"].IsInt() || doc["dev_id"].GetInt() < 0) {
+        err = "missing or invalid field: dev_id";
+        return -1;
+    }
+    req.dev_id = doc["dev_id"].GetInt();
+    if (!doc.HasMember("config") || !is_valid_json_string(doc["config"], true)) {
+        err = "missing or invalid field: config";
+        return -1;
+    }
+    req.config.assign(doc["config"].GetString(), doc["config"].GetStringLength());
+    return 0;
+}
+
 int ublkd_parse_acquire(const std::string &body, UblkdAcquireRequest &req,
                         std::string &err) {
     rapidjson::Document doc;
-    doc.Parse(body.c_str());
-    if (doc.HasParseError() || !doc.IsObject()) {
-        err = "request body is not a JSON object";
+    if (!parse_json_object(body, doc, err))
+        return -1;
+    if (!doc.HasMember("config") || !is_valid_json_string(doc["config"], true)) {
+        err = "missing or invalid field: config";
         return -1;
     }
-    if (!doc.HasMember("config") || !doc["config"].IsString() ||
-        doc["config"].GetStringLength() == 0) {
-        err = "missing required field: config";
-        return -1;
-    }
-    req.config = doc["config"].GetString();
+    req.config.assign(doc["config"].GetString(), doc["config"].GetStringLength());
     if (doc.HasMember("mode")) {
-        if (!doc["mode"].IsString()) {
+        if (!is_valid_json_string(doc["mode"], true)) {
             err = "mode must be a string";
             return -1;
         }
-        req.mode = doc["mode"].GetString();
+        req.mode.assign(doc["mode"].GetString(), doc["mode"].GetStringLength());
         if (req.mode != "shared" && req.mode != "exclusive") {
             err = "mode must be 'shared' or 'exclusive'";
             return -1;

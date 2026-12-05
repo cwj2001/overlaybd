@@ -349,7 +349,7 @@ jobs:
         sudo umount ublk_mp
         # always unmount before del; del stops the daemon and removes /dev/ublkbN
         sudo /opt/overlaybd/bin/overlaybd-ublk del -n $devid
-    - name: E2E Test ublk pool
+    - name: E2E Test ublk pool and live snapshot
       working-directory: ${{github.workspace}}/build
       shell: bash
       run: |
@@ -378,6 +378,7 @@ jobs:
           --socket-path "$W/ublkd.sock" \
           --service-config "$W/service.json" \
           --cache-dir "$W/cache" \
+          --enable-shared-devices \
           --pool-low 8 --pool-high 8 --pool-size-gb 1 \
           > "$W/daemon.out" 2>&1 &
         dpid=$!
@@ -398,8 +399,16 @@ jobs:
         # script also asserts that no device is left after the last release.
         # shellcheck disable=SC2086
         rc=0
+        failed_step=""
         sudo python3 ${{github.workspace}}/src/ublk/test/pool_stress.py \
-          "$W/ublkd.sock" 8 $cfgs || rc=$?
+          "$W/ublkd.sock" 8 $cfgs || { rc=$?; failed_step="ublk pool stress"; }
+        if [ $rc -eq 0 ]; then
+          commit_bin=/opt/overlaybd/bin/overlaybd-commit
+          [ -x "$commit_bin" ] || commit_bin=${{github.workspace}}/build/output/overlaybd-commit
+          sudo python3 ${{github.workspace}}/src/ublk/test/snapshot_e2e.py \
+            "$W/ublkd.sock" "$W/snapshot-e2e" "$create" "$commit_bin" \
+            || { rc=$?; failed_step="ublk live snapshot E2E"; }
+        fi
         # sudo runs the daemon as its child, so address the daemon by its unique
         # socket path and wait for the device nodes to disappear.
         sudo pkill -TERM -f "overlaybd-ublkd --socket-path $W/ublkd.sock" || true
@@ -410,7 +419,7 @@ jobs:
         sudo pkill -9 -f "overlaybd-ublkd --socket-path $W/ublkd.sock" || true
         cat "$W/ublkd.log" 2>/dev/null | tail -40 || true
         if [ $rc -ne 0 ]; then
-          echo "::error::ublk pool stress failed"
+          echo "::error::${failed_step} failed"
           exit $rc
         fi
         if ls /dev/ublkb* >/dev/null 2>&1; then

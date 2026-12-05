@@ -101,12 +101,15 @@ curl --unix-socket $SOCK -X POST -d '{"config":"/path/config.v1.json"}' http://d
 curl --unix-socket $SOCK http://d/v1/list
 curl --unix-socket $SOCK -X POST -d '{"dev_id":0}' http://d/v1/del
 curl --unix-socket $SOCK -X POST -d '{"dev_id":0,"size_gb":50,"resize_fs":true}' http://d/v1/resize
+curl --unix-socket $SOCK -X POST -d '{"dev_id":0,"config":"/path/new_config.json"}' http://d/v1/snapshot
 curl --unix-socket $SOCK -X POST http://d/v1/shutdown   # stops all devices
 ```
 
 `add` replies once the device is usable; `del` replies after full teardown;
 online `resize` (grow only, writable images) additionally needs a kernel
-with `UBLK_F_UPDATE_SIZE` (mainline >= 6.11). Writable images are mounted
+with `UBLK_F_UPDATE_SIZE` (mainline >= 6.11); live `snapshot` (exclusive
+writable images, see [live-snapshot.md](live-snapshot.md)) drains in-flight
+I/O before sealing the active upper layer. Writable images are mounted
 exclusively across the daemon and CLI processes; devices owned by the
 daemon must be deleted through its API (the CLI `del` refuses them). A
 systemd unit template is installed at /opt/overlaybd/overlaybd-ublkd.service.

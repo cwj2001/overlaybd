@@ -79,6 +79,12 @@ int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache
     // gzip cache has its own directory; only patch if the section exists
     if (doc.HasMember("gzipCacheConfig"))
         set_str(doc["gzipCacheConfig"], "cacheDir", gzip_dir);
+    // Disable legacy TCMU ApiServer (/snapshot): ublk live snapshots must go
+    // through UblkDevice::snapshot() (ublkd POST /v1/snapshot) so the queue
+    // drains inflight I/O and hands over layer locks atomically. Loop to strip
+    // duplicate JSON members as well (ServiceConfig::enable defaults to false).
+    while (doc.HasMember("serviceConfig"))
+        doc.RemoveMember("serviceConfig");
 
     rapidjson::StringBuffer sb;
     rapidjson::Writer<rapidjson::StringBuffer> writer(sb);

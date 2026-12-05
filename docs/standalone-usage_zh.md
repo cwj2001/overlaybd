@@ -85,10 +85,11 @@ curl --unix-socket $SOCK -X POST -d '{"config":"/path/config.v1.json"}' http://d
 curl --unix-socket $SOCK http://d/v1/list
 curl --unix-socket $SOCK -X POST -d '{"dev_id":0}' http://d/v1/del
 curl --unix-socket $SOCK -X POST -d '{"dev_id":0,"size_gb":50,"resize_fs":true}' http://d/v1/resize
+curl --unix-socket $SOCK -X POST -d '{"dev_id":0,"config":"/path/new_config.json"}' http://d/v1/snapshot
 curl --unix-socket $SOCK -X POST http://d/v1/shutdown   # 停止所有设备
 ```
 
-`add` 在设备可用时返回；`del` 在完全拆除后返回；在线 `resize`（仅扩容、可写镜像）还需要带有 `UBLK_F_UPDATE_SIZE` 的内核（mainline >= 6.11）。可写镜像在守护进程和 CLI 进程之间以排他方式挂载；由守护进程持有的设备必须通过其 API 删除（CLI 的 `del` 会拒绝这些设备）。systemd 单元模板安装在 /opt/overlaybd/overlaybd-ublkd.service。
+`add` 在设备可用时返回；`del` 在完全拆除后返回；在线 `resize`（仅扩容、可写镜像）还需要带有 `UBLK_F_UPDATE_SIZE` 的内核（mainline >= 6.11）；在线 `snapshot`（独占可写镜像，详见 [live-snapshot_zh.md](live-snapshot_zh.md)）会在队列线程排空在途 I/O 后对当前可写层做 seal 并切换新 upper。可写镜像在守护进程和 CLI 进程之间以排他方式挂载；由守护进程持有的设备必须通过其 API 删除（CLI 的 `del` 会拒绝这些设备）。systemd 单元模板安装在 /opt/overlaybd/overlaybd-ublkd.service。
 
 ### 注意事项
 
