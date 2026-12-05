@@ -1,0 +1,62 @@
+src/ublk/ublkd_main.cpp
+  h_ccf8ab871ccace 57,142-143,187-188,196-202,205-206,209-214,227-228,245,248-249,251,253-262,271,274,344-383,385,398,470-518,520-537,540,543,549,559,561-568,570-574,596,608,637-638,642-644,671-673,701,730-732,734-745,760-761,932-934
+  h_ccf8ab871ccace 384,569,733
+src/ublk/ublkd_protocol.cpp
+  h_ccf8ab871ccace 18,23-37,41,43-48,50-51,54,71-72,75-76,83,96,120-132,134,141,143-144,147,149,153
+  h_ccf8ab871ccace 49,133,135-137
+src/ublk/config_patch.cpp
+  h_ccf8ab871ccace 82-87
+src/ublk/test/ublkd_http.py
+  h_ccf8ab871ccace 1-52
+src/ublk/test/pool_stress.py
+  h_ccf8ab871ccace 15-16,34
+src/ublk/config_patch.h
+  h_ccf8ab871ccace 22-25
+docs/standalone-usage_zh.md
+  h_ccf8ab871ccace 88,92
+docs/live-snapshot_zh.md
+  h_ccf8ab871ccace 43-56,78,80,84,86,92,94
+docs/standalone-usage.md
+  h_ccf8ab871ccace 104,110-112
+.github/workflows/cmake.yml
+  h_ccf8ab871ccace 352,381,402,404-411,422
+docs/live-snapshot.md
+  h_ccf8ab871ccace 43-56,78,80,86,88,94,96
+src/ublk/test/snapshot_e2e.py
+  h_ccf8ab871ccace 1-1452
+src/ublk/ublk_device.cpp
+  h_ccf8ab871ccace 22,133-152,159-160,176-177,201-204,271-272,274-278,281-297,300-309,352-353,355,357,365,373-393,396,398-509,536-557,735-773,777-784,786,788-789,795,797-798,801-802,804-805,829-835,839,841,879-883,885-887,889-890,926-928,966-970,974-1031,1034-1038,1042,1066-1107,1109-1113,1115-1119,1122-1128,1130-1141,1143-1145,1147-1165,1167-1256,1258-1268,1270-1787,1789-1813,1815-1817,1987-1990,2025-2229,2244,2248-2249,2252-2253,2255-2257,2261-2269,2277-2283,2308,2313,2317-2325,2333-2334,2346-2347,2350-2357,2364,2369-2372,2374-2376,2378-2390
+  s_a82cc4fa301e93::t_2f64affd0f2e15 298-299,774-775,1032-1033,1108,1120-1121,1129,1142,1257,1269,1788,1814,1818-1833,1835-1845,1847-1873,2230-2243,2245-2247,2250-2251,2254,2258-2260,2270-2276,2284-2285,2300,2304-2307,2309,2311-2312,2335-2339,2343-2345,2373,2377,2402-2428,2430-2432,2434-2447,2586-2590,2602-2624,2626,2629
+src/ublk/ublk_device.h
+  h_ccf8ab871ccace 18-19,24,28-29,31,78-134,186-188,192,201-202,205-216,218-230,273-281,287,290-299
+  h_ccf8ab871ccace 217
+src/ublk/ublkd_protocol.h
+  h_ccf8ab871ccace 40,71-78
+  h_ccf8ab871ccace 79
+src/ublk/snapshot_locks.h
+  h_ccf8ab871ccace 1-301
+src/ublk/test/ublk_dispatch_test.cpp
+  h_ccf8ab871ccace 19-20,26,28,30-35,291-310,367,404-421,423-427,448,485-772
+  h_ccf8ab871ccace 311-312,422,428-429,773-774
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e5c51c6d862f84e6d689c2d40bda3f167182f8f4",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  },
+  "sessions": {
+    "s_a82cc4fa301e93": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a23a0d-ed82-7478-9db7-1e533c978998",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
