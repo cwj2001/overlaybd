@@ -17,6 +17,7 @@
 #include <list>
 #include <string>
 #include <cstdint>
+#include <sys/stat.h>
 #include <photon/fs/filesystem.h>
 
 class ImageFile;
@@ -28,6 +29,12 @@ static std::string DOWNLOAD_TMP_NAME = ".download";
 
 bool check_downloaded(const std::string &dir);
 
+// Compute SHA-256 directly from an already-open fd on a joined worker thread
+// (yielding via photon::semaphore without detaching) and compare against
+// expected_digest.
+bool verify_fd_sha256(int fd, const std::string &expected_digest,
+                      std::string *computed_out = nullptr);
+
 class BkDownload {
 public:
     std::string dir;
@@ -38,9 +45,7 @@ public:
     void unlock_file();
 
     BkDownload() = delete;
-    ~BkDownload() {
-        delete src_file;
-    }
+    ~BkDownload();
     BkDownload(ISwitchFile *sw_file, photon::fs::IFile *src_file, size_t file_size,
                const std::string &dir, const std::string &digest, const std::string &url,
                int &running, int32_t limit_MB_ps, int32_t try_cnt, uint32_t bs)
@@ -50,9 +55,10 @@ public:
     }
 
 private:
-    void switch_to_local_file();
+    void cleanup_tmp();
+    void switch_to_local_file(photon::fs::IFile *verified_file, int lock_fd);
     bool download_blob();
-    bool download_done();
+    bool download_done(photon::fs::IFile *&verified_out, int &lock_fd_out);
 
     ISwitchFile *sw_file = nullptr;
     photon::fs::IFile *src_file = nullptr;
@@ -63,6 +69,10 @@ private:
     int32_t limit_MB_ps;
     uint32_t block_size;
     bool force_download = false;
+    int tmp_dirfd = -1;
+    int tmp_fd = -1;
+    std::string tmp_fallback_name;
+    struct stat tmp_fallback_st = {};
 };
 
 void bk_download_proc(std::list<BKDL::BkDownload *> &, uint64_t, int &);

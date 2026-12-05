@@ -348,23 +348,138 @@ ImageService::reload_auth(const char *remote_path) {
     return std::make_pair("", "");
 }
 
-void ImageService::set_result_file(std::string &filename, std::string &data) {
+void ImageService::set_result_file(std::string &filename, std::string &data,
+                                   const rapidjson::Value *cfg,
+                                   const char *config_path) {
     if (filename == "") {
         LOG_WARN("no resultFile config set, ignore writing result");
         return;
     }
 
-    auto file = open_localfile_adaptor(filename.c_str(),
-                                                   O_RDWR | O_CREAT | O_TRUNC);
-    if (file == nullptr) {
-        LOG_ERROR("failed to open result file", filename);
+    // Pin the parent directory fd first and read its kernel canonical path via
+    // /proc/self/fd so a parent symlink swap cannot redirect openat(O_CREAT)
+    // onto another device's active config/journal/layer path.
+    std::string dir = ".";
+    std::string base = filename;
+    auto slash = filename.find_last_of('/');
+    if (slash != std::string::npos) {
+        dir = (slash == 0) ? std::string("/") : filename.substr(0, slash);
+        base = filename.substr(slash + 1);
+    }
+    if (base.empty() || base == "." || base == "..") {
+        LOG_ERROR("refusing invalid resultFile path `", filename);
         return;
     }
-    DEFER(delete file);
 
-    if (file->write(data.c_str(), data.size()) != (ssize_t)data.size()) {
-        LOG_ERROR("write(`,`), path:`, `:`", data.c_str(), data.size(),
-                  filename.c_str(), errno, strerror(errno));
+    int dirfd = ::open(dir.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dirfd < 0) {
+        LOG_ERROR("failed to open resultFile parent dir `: `", dir, strerror(errno));
+        return;
+    }
+    DEFER(::close(dirfd));
+
+    struct stat dir_st = {};
+    if (::fstat(dirfd, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) {
+        LOG_ERROR("failed to fstat resultFile parent dir `: `", dir, strerror(errno));
+        return;
+    }
+
+    char real_dir_buf[PATH_MAX];
+    std::string proc_dir = "/proc/self/fd/" + std::to_string(dirfd);
+    ssize_t rl = ::readlink(proc_dir.c_str(), real_dir_buf, sizeof(real_dir_buf) - 1);
+    if (rl <= 0) {
+        LOG_ERROR("failed to resolve resultFile parent dir `: `", dir, strerror(errno));
+        return;
+    }
+    real_dir_buf[rl] = '\0';
+    std::string real_dir(real_dir_buf, static_cast<size_t>(rl));
+    if (real_dir.empty() || real_dir[0] != '/' ||
+        (real_dir.size() >= 10 && real_dir.compare(real_dir.size() - 10, 10, " (deleted)") == 0)) {
+        LOG_ERROR("refusing unanchored or deleted resultFile parent dir `", real_dir);
+        return;
+    }
+    std::string real_target = (real_dir == "/" ? std::string("/") : real_dir + "/") + base;
+
+    if (cfg != nullptr &&
+        image_config_path_collides(*cfg, config_path ? config_path : "", real_target)) {
+        LOG_ERROR("refusing to open resultFile ` colliding with config/journal/layer",
+                  real_target);
+        return;
+    }
+
+    int path_lock_fd = -1;
+    int dentry_lock_fd = -1;
+    if (on_lock_result_path) {
+        if (on_lock_result_path(real_target, static_cast<uint64_t>(dir_st.st_dev),
+                                static_cast<uint64_t>(dir_st.st_ino), base,
+                                path_lock_fd, dentry_lock_fd) != 0) {
+            LOG_ERROR("refusing to open resultFile `: path is locked by an active device",
+                      real_target);
+            return;
+        }
+    }
+    DEFER({
+        if (dentry_lock_fd >= 0)
+            ::close(dentry_lock_fd);
+        if (path_lock_fd >= 0)
+            ::close(path_lock_fd);
+    });
+
+    // Open WITHOUT O_TRUNC via dirfd + O_NOFOLLOW so a dangling symlink can
+    // never create a file at another device's journal path; if the final
+    // component is an existing symlink, reopen without O_CREAT and still
+    // validate + lock its target inode before truncating.
+    int fd = ::openat(dirfd, base.c_str(),
+                      O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+    if (fd < 0 && errno == ELOOP) {
+        fd = ::openat(dirfd, base.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC, 0644);
+    }
+    if (fd < 0) {
+        LOG_ERROR("failed to open result file `: `", filename, strerror(errno));
+        return;
+    }
+    DEFER(::close(fd));
+
+    struct stat rst = {};
+    if (::fstat(fd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+        LOG_ERROR("refusing to write non-regular resultFile `", filename);
+        return;
+    }
+    if (cfg != nullptr &&
+        image_config_inode_collides(*cfg, config_path ? config_path : "", rst)) {
+        LOG_ERROR("refusing to truncate resultFile ` whose inode aliases config/layer",
+                  filename);
+        return;
+    }
+    int lock_fd = -1;
+    if (on_lock_result_inode) {
+        lock_fd = on_lock_result_inode(static_cast<uint64_t>(rst.st_dev),
+                                       static_cast<uint64_t>(rst.st_ino));
+        if (lock_fd < 0) {
+            LOG_ERROR("refusing to truncate resultFile `: inode is locked by an active device",
+                      filename);
+            return;
+        }
+    }
+    DEFER({
+        if (lock_fd >= 0)
+            ::close(lock_fd);
+    });
+
+    if (::ftruncate(fd, 0) != 0) {
+        LOG_ERROR("ftruncate resultFile ` failed: `", filename, strerror(errno));
+        return;
+    }
+    for (size_t done = 0; done < data.size();) {
+        ssize_t n = ::write(fd, data.data() + done, data.size() - done);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            LOG_ERROR("write(`,`), path:`, `:`", data.c_str(), data.size(),
+                      filename.c_str(), errno, strerror(errno));
+            break;
+        }
+        done += static_cast<size_t>(n);
     }
     LOG_DEBUG("write to result file: `, content: `", filename.c_str(),
               data.c_str());
@@ -568,14 +683,14 @@ bool ImageService::enable_acceleration() {
     }
 }
 
-ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id) {
+ImageFile *ImageService::create_image_file_parsed(const char *config_path,
+                                                  ImageConfigNS::ImageConfig &cfg,
+                                                  const std::string &dev_id,
+                                                  const BeforeOpenUpperFn &before_open_upper,
+                                                  const PrevalidatedUndo *expected_undo) {
     ImageConfigNS::GlobalConfig defaultDlCfg;
     if (!defaultDlCfg.ParseJSON(m_config_path)) {
         LOG_WARN("default download config parse failed, ignore");
-    }
-    ImageConfigNS::ImageConfig cfg;
-    if (!cfg.ParseJSON(config_path)) {
-        LOG_ERROR_RETURN(0, nullptr, "error parse image config");
     }
     if (!cfg.IsObject()) {
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
@@ -586,11 +701,16 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
         cfg.AddMember("download", defaultDlCfg["download"], cfg.GetAllocator());
     }
 
+    if (image_config_result_file_collides(cfg, config_path ? config_path : "")) {
+        LOG_ERROR_RETURN(EINVAL, nullptr,
+                         "resultFile collides with config/journal or layer path: `", config_path);
+    }
+
     if (!cfg.is_valid()) {
         if (cfg.HasMember("resultFile") && cfg["resultFile"].IsString()) {
             std::string resFile = cfg["resultFile"].GetString();
             std::string data = "failed:invalid image config";
-            set_result_file(resFile, data);
+            set_result_file(resFile, data, &cfg, config_path);
         }
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
     }
@@ -604,18 +724,39 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
 
     auto resFile = cfg.resultFile();
     errno = 0;
-    ImageFile *ret = new ImageFile(cfg, *this, dev_id, config_path);
+    ImageFile *ret =
+        new ImageFile(cfg, *this, dev_id, config_path, before_open_upper, expected_undo);
     if (ret->m_status <= 0) {
         int saved_errno = errno;
         std::string data = "failed:" + ret->m_exception;
-        set_result_file(resFile, data);
+        set_result_file(resFile, data, &cfg, config_path);
         delete ret;
         errno = saved_errno;
         return NULL;
     }
     std::string data = "success";
-    set_result_file(resFile, data);
+    set_result_file(resFile, data, &cfg, config_path);
     return ret;
+}
+
+ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id) {
+    ImageConfigNS::ImageConfig cfg;
+    if (!cfg.ParseJSON(config_path)) {
+        LOG_ERROR_RETURN(EINVAL, nullptr, "error parse image config");
+    }
+    return create_image_file_parsed(config_path, cfg, dev_id);
+}
+
+ImageFile *ImageService::create_image_file_from_bytes(const char *config_path,
+                                                      const std::string &config_bytes,
+                                                      const std::string &dev_id,
+                                                      const BeforeOpenUpperFn &before_open_upper,
+                                                      const PrevalidatedUndo *expected_undo) {
+    ImageConfigNS::ImageConfig cfg;
+    if (!cfg.ParseJSONStream(config_bytes)) {
+        LOG_ERROR_RETURN(EINVAL, nullptr, "error parse image config bytes");
+    }
+    return create_image_file_parsed(config_path, cfg, dev_id, before_open_upper, expected_undo);
 }
 
 int ImageService::register_image_file(const std::string& dev_id, ImageFile* file) {

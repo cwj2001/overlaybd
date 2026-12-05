@@ -1144,7 +1144,7 @@ size_t compress_raw_index(SegmentMapping *mapping, size_t n) {
     for (j = 1, i = 0; j < n; ++j)
         if (mapping[i].end() == mapping[j].offset && mapping[i].mend() == mapping[j].moffset &&
             (!(mapping[i].zeroed ^ mapping[j].zeroed)) && mapping[i].tag == mapping[j].tag &&
-            (uint64_t)(mapping[i].length + mapping[j].length) < SegmentMapping::MAX_LENGTH) {
+            (uint64_t)(mapping[i].length + mapping[j].length) <= SegmentMapping::MAX_LENGTH) {
             mapping[i].length += mapping[j].length;
         } else {
             mapping[++i] = mapping[j];
@@ -1163,7 +1163,7 @@ size_t compress_raw_index_predict(const SegmentMapping *mapping, size_t n) {
     for (j = 1, i = 0; j < n; ++j)
         if (m.end() == mapping[j].offset && m.tag == mapping[j].tag &&
             m.zeroed == mapping[j].zeroed &&
-            (uint64_t)(m.length + mapping[j].length) < SegmentMapping::MAX_LENGTH) {
+            (uint64_t)(m.length + mapping[j].length) <= SegmentMapping::MAX_LENGTH) {
             m.length += mapping[j].length;
         } else {
             m = mapping[j];

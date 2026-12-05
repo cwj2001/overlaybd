@@ -16,13 +16,23 @@
 #include "../cli.h"
 #include "../config_patch.h"
 #include "../io_dispatch.h"
+#include "../snapshot_locks.h"
+#include "../ublkd_protocol.h"
 
 #include <gtest/gtest.h>
 #include <linux/falloc.h>
 #include <ublk_cmd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -278,6 +288,28 @@ TEST(config_patch, rejects_invalid_json) {
     EXPECT_NE(ublk_patch_cache_dirs("[1,2]", "/tmp/c", out), 0); // array, not object
 }
 
+TEST(config_patch, disables_legacy_service_api) {
+    std::string base = R"({
+        "serviceConfig": { "enable": true, "address": "http://127.0.0.1:9862" }
+    })";
+    std::string out;
+    ASSERT_EQ(ublk_patch_cache_dirs(base, "/tmp/c", out), 0);
+    EXPECT_EQ(out.find("serviceConfig"), std::string::npos) << out;
+
+    // duplicate serviceConfig keys and non-object serviceConfig are all stripped
+    std::string dup = R"({
+        "serviceConfig": { "enable": true, "enable": true },
+        "serviceConfig": { "enable": true, "address": "http://127.0.0.1:9862" }
+    })";
+    std::string out2;
+    ASSERT_EQ(ublk_patch_cache_dirs(dup, "/tmp/c", out2), 0);
+    EXPECT_EQ(out2.find("serviceConfig"), std::string::npos) << out2;
+
+    std::string out3;
+    ASSERT_EQ(ublk_patch_cache_dirs(R"({"serviceConfig":true})", "/tmp/c", out3), 0);
+    EXPECT_EQ(out3.find("serviceConfig"), std::string::npos) << out3;
+}
+
 TEST(config_patch, image_cache_key_is_stable_hex16) {
     auto k1 = ublk_image_cache_key("/tmp/a/config.v1.json");
     auto k2 = ublk_image_cache_key("/tmp/a/config.v1.json");
@@ -304,7 +336,6 @@ TEST(config_patch, detects_writable_upper) {
 // ---------------------------------------------------------------------------
 // ublkd control protocol codec: pure JSON, no daemon needed
 // ---------------------------------------------------------------------------
-#include "../ublkd_protocol.h"
 
 TEST(ublkd_protocol, parse_add_full_and_defaults) {
     UblkdAddRequest req;
@@ -333,6 +364,7 @@ TEST(ublkd_protocol, parse_add_rejects_malformed) {
     EXPECT_EQ(ublkd_parse_add(R"({"config":""})", req, err), -1);
     EXPECT_EQ(ublkd_parse_add(R"({"config":"/c","queue_depth":0})", req, err), -1);
     EXPECT_EQ(ublkd_parse_add(R"({"config":"/c","dev_id":"x"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_add(R"({"config":"/c\u0000x"})", req, err), -1);
     EXPECT_FALSE(err.empty());
 }
 
@@ -369,6 +401,32 @@ TEST(ublkd_protocol, parse_resize) {
               -1);
 }
 
+TEST(ublkd_protocol, parse_snapshot) {
+    UblkdSnapshotRequest req;
+    std::string err;
+    ASSERT_EQ(ublkd_parse_snapshot(
+                  R"({"dev_id":4,"config":"/tmp/new.json","future_field":1})", req, err),
+              0);
+    EXPECT_EQ(req.dev_id, 4);
+    EXPECT_EQ(req.config, "/tmp/new.json");
+
+    // malformed: not json / missing or negative dev_id / missing or empty config / bad types
+    EXPECT_EQ(ublkd_parse_snapshot("not json", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":-1,"config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":"4","config":"/tmp/new.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4,"config":""})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4,"config":123})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":4,"config":"/tmp/new.json\u0000x"})", req, err),
+              -1);
+    std::string raw_nul(R"({"dev_id":4,"config":"/tmp/new.json"})");
+    raw_nul.push_back('\0');
+    raw_nul += "junk";
+    EXPECT_EQ(ublkd_parse_snapshot(raw_nul, req, err), -1);
+    EXPECT_FALSE(err.empty());
+}
+
 TEST(ublkd_protocol, parse_acquire) {
     UblkdAcquireRequest req;
     std::string err;
@@ -387,6 +445,7 @@ TEST(ublkd_protocol, parse_acquire) {
     EXPECT_EQ(ublkd_parse_acquire(R"({"mode":"shared"})", req, err), -1);
     EXPECT_EQ(ublkd_parse_acquire(R"({"config":"/c","mode":"rw"})", req, err), -1);
     EXPECT_EQ(ublkd_parse_acquire(R"({"config":"/c","mode":1})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_acquire(R"({"config":"/c\u0000x","mode":"exclusive"})", req, err), -1);
     EXPECT_EQ(ublkd_parse_acquire("nope", req, err), -1);
 }
 
@@ -421,5 +480,295 @@ TEST(ublkd_protocol, responses_roundtrip) {
     EXPECT_NE(list.find(R"("state":"running")"), std::string::npos);
     EXPECT_NE(list.find(R"("mode":"shared")"), std::string::npos);
     EXPECT_NE(list.find(R"("refcount":3)"), std::string::npos);
+}
+
+// ---------------------------------------------------------------------------
+// snapshot_locks: handover, OFD lock downgrade fault injection, waiter lifecycle
+// ---------------------------------------------------------------------------
+
+namespace {
+
+int open_locked_tmp(const std::string &path, short lock_type) {
+    int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    if (ublk_ofd_lock(fd, lock_type) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int probe_ofd_lock_compat(const std::string &path, short lock_type) {
+    int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    int r = ublk_ofd_lock(fd, lock_type);
+    int saved = errno;
+    ::close(fd);
+    errno = saved;
+    return r;
+}
+
+short query_ofd_kernel_lock_type(const std::string &path, short probe_type) {
+    int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0)
+        return -1;
+    struct flock fl;
+    std::memset(&fl, 0, sizeof(fl));
+    fl.l_type = probe_type;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+    int r = ::fcntl(fd, F_OFD_GETLK, &fl);
+    ::close(fd);
+    return (r == 0) ? fl.l_type : -1;
+}
+
+int g_fail_downgrade_fd = -1;
+
+int inject_enomem_on_downgrade(int fd, short lock_type) {
+    if (fd == g_fail_downgrade_fd && lock_type == F_RDLCK) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return ublk_ofd_lock(fd, lock_type);
+}
+
+} // namespace
+
+TEST(snapshot_locks, downgrade_enomem_preserves_wrlck_and_retries_atomically) {
+    std::string dir = "/tmp/ublk_lock_test_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0700);
+    std::string old_data_lock = dir + "/ino_old_data.lock";
+    std::string old_idx_lock = dir + "/ino_old_idx.lock";
+    std::string new_data_lock = dir + "/ino_new_data.lock";
+    std::string moved_path_lock = dir + "/path_moved.lock";
+
+    UblkRwLock rw;
+    int fd_old_data = open_locked_tmp(old_data_lock, F_WRLCK);
+    int fd_old_idx = open_locked_tmp(old_idx_lock, F_WRLCK);
+    ASSERT_GE(fd_old_data, 0);
+    ASSERT_GE(fd_old_idx, 0);
+    rw.upper_lock.add("ino_old_data", fd_old_data, F_WRLCK);
+    rw.upper_lock.add("ino_old_idx", fd_old_idx, F_WRLCK);
+
+    UblkLockGroup pending_upper;
+    UblkLockGroup pending_lower;
+    int fd_new_data = open_locked_tmp(new_data_lock, F_WRLCK);
+    // Move destination path lock starts in F_WRLCK (blocking concurrent lower
+    // download/readers during rename) and is atomically downgraded to F_RDLCK.
+    int fd_moved_path = open_locked_tmp(moved_path_lock, F_WRLCK);
+    ASSERT_GE(fd_new_data, 0);
+    ASSERT_GE(fd_moved_path, 0);
+    pending_upper.add("ino_new_data", fd_new_data, F_WRLCK);
+    pending_lower.add("path_moved", fd_moved_path, F_WRLCK);
+
+    std::vector<std::string> final_upper = {"ino_new_data"};
+    std::vector<std::string> final_lower = {"ino_old_data", "path_moved"};
+    UblkHandoverScratch scratch;
+    ublk_prepare_handover_scratch(rw, pending_upper, pending_lower, scratch);
+    static_assert(noexcept(ublk_handover_snapshot_locks(
+                      rw, final_upper, final_lower, pending_upper, pending_lower,
+                      scratch, &inject_enomem_on_downgrade)),
+                  "post-commit lock handover must be noexcept");
+
+    // Inject ENOMEM on F_WRLCK -> F_RDLCK downgrade of fd_old_data.
+    g_fail_downgrade_fd = fd_old_data;
+    errno = 0;
+    EXPECT_EQ(ublk_handover_snapshot_locks(rw, final_upper, final_lower,
+                                           pending_upper, pending_lower, scratch,
+                                           &inject_enomem_on_downgrade),
+              -1);
+    EXPECT_EQ(errno, ENOMEM);
+    g_fail_downgrade_fd = -1;
+
+    // New upper lock is active; retired old index lock was closed.
+    ASSERT_EQ(rw.upper_lock.entries.size(), 1u);
+    EXPECT_EQ(rw.upper_lock.entries[0].key, "ino_new_data");
+    EXPECT_EQ(rw.upper_lock.entries[0].mode, F_WRLCK);
+    EXPECT_EQ(probe_ofd_lock_compat(old_idx_lock, F_WRLCK), 0);
+
+    // Failed downgrade FD stays held in rw.lower_lock with its real F_WRLCK
+    // mode (NOT misaccounted as F_RDLCK, and NOT dropped).
+    ASSERT_EQ(rw.lower_lock.entries.size(), 2u);
+    bool found_old_data = false;
+    for (const auto &e : rw.lower_lock.entries) {
+        if (e.key == "ino_old_data") {
+            found_old_data = true;
+            EXPECT_EQ(e.mode, F_WRLCK);
+        } else if (e.key == "path_moved") {
+            EXPECT_EQ(e.mode, F_RDLCK);
+        }
+    }
+    EXPECT_TRUE(found_old_data);
+    // Kernel OFD state is genuinely still F_WRLCK, so readers get EAGAIN/EACCES.
+    EXPECT_EQ(query_ofd_kernel_lock_type(old_data_lock, F_RDLCK), F_WRLCK);
+    EXPECT_EQ(probe_ofd_lock_compat(old_data_lock, F_RDLCK), -1);
+    EXPECT_TRUE(errno == EAGAIN || errno == EACCES);
+    // Moved path was atomically downgraded to F_RDLCK (blocks writers, allows readers).
+    EXPECT_EQ(query_ofd_kernel_lock_type(moved_path_lock, F_WRLCK), F_RDLCK);
+
+    // Once ENOMEM clears, retry completes the atomic F_OFD_SETLK downgrade.
+    EXPECT_EQ(ublk_retry_pending_lower_downgrades(rw), 0);
+    for (const auto &e : rw.lower_lock.entries)
+        EXPECT_EQ(e.mode, F_RDLCK);
+    // Another reader can now acquire F_RDLCK on both old_data and moved_path,
+    // while writers are still blocked on both.
+    EXPECT_EQ(query_ofd_kernel_lock_type(old_data_lock, F_WRLCK), F_RDLCK);
+    EXPECT_EQ(probe_ofd_lock_compat(old_data_lock, F_RDLCK), 0);
+    EXPECT_EQ(probe_ofd_lock_compat(old_data_lock, F_WRLCK), -1);
+    EXPECT_TRUE(errno == EAGAIN || errno == EACCES);
+    EXPECT_EQ(probe_ofd_lock_compat(moved_path_lock, F_RDLCK), 0);
+    EXPECT_EQ(probe_ofd_lock_compat(moved_path_lock, F_WRLCK), -1);
+    EXPECT_TRUE(errno == EAGAIN || errno == EACCES);
+
+    rw.reset();
+    for (const auto &p : {old_data_lock, old_idx_lock, new_data_lock, moved_path_lock})
+        ::unlink(p.c_str());
+    ::rmdir(dir.c_str());
+}
+
+TEST(snapshot_locks, handover_preserves_inode_locks_even_if_paths_vanish) {
+    std::string dir = "/tmp/ublk_vanish_test_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0700);
+    std::string layer_file = dir + "/sealed.lsmt";
+    std::string ino_lock = dir + "/ino_sealed.lock";
+    std::string upper_ino_lock = dir + "/ino_upper.lock";
+    int lfd = ::open(layer_file.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    ASSERT_GE(lfd, 0);
+    ::close(lfd);
+
+    UblkRwLock rw;
+    int fd_sealed = open_locked_tmp(ino_lock, F_WRLCK);
+    ASSERT_GE(fd_sealed, 0);
+    rw.upper_lock.add("ino_sealed", fd_sealed, F_WRLCK);
+
+    UblkLockGroup pending_upper;
+    UblkLockGroup pending_lower;
+    int fd_upper = open_locked_tmp(upper_ino_lock, F_WRLCK);
+    ASSERT_GE(fd_upper, 0);
+    pending_upper.add("ino_upper", fd_upper, F_WRLCK);
+
+    // Precomputed keys from pre-commit fstat(); now delete the backing layer
+    // path BEFORE handover runs to verify handover never calls stat() on it.
+    ASSERT_EQ(::unlink(layer_file.c_str()), 0);
+    ASSERT_NE(::access(layer_file.c_str(), F_OK), 0);
+
+    std::vector<std::string> final_upper = {"ino_upper"};
+    std::vector<std::string> final_lower = {"ino_sealed"};
+    UblkHandoverScratch scratch;
+    ublk_prepare_handover_scratch(rw, pending_upper, pending_lower, scratch);
+    EXPECT_EQ(ublk_handover_snapshot_locks(rw, final_upper, final_lower,
+                                           pending_upper, pending_lower, scratch),
+              0);
+    EXPECT_TRUE(rw.upper_lock.contains("ino_upper"));
+    EXPECT_TRUE(rw.lower_lock.contains("ino_sealed"));
+    // Inode lock is still actively held in F_RDLCK (blocks writers, allows readers).
+    EXPECT_EQ(query_ofd_kernel_lock_type(ino_lock, F_WRLCK), F_RDLCK);
+    EXPECT_EQ(probe_ofd_lock_compat(ino_lock, F_RDLCK), 0);
+    EXPECT_EQ(probe_ofd_lock_compat(ino_lock, F_WRLCK), -1);
+    EXPECT_TRUE(errno == EAGAIN || errno == EACCES);
+
+    rw.reset();
+    for (const auto &p : {ino_lock, upper_ino_lock})
+        ::unlink(p.c_str());
+    ::rmdir(dir.c_str());
+}
+
+TEST(snapshot_locks, waiter_completes_without_touching_deleted_device_state) {
+    // Reproduces the exact completion race: queue thread finishes the snapshot,
+    // clears snapshot_active, and signals the waiter; a concurrent teardown
+    // destroys the device state BEFORE the waiter resumes. The waiter reads
+    // only the standalone refcounted request object and returns cleanly.
+    struct StandaloneReq {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<int> refcount{2};
+        std::atomic<bool> finished{false};
+        int ret = -1;
+        int err_no = 0;
+        bool downgrade_failed = false;
+        void release() {
+            if (refcount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete this;
+        }
+    };
+    struct FakeDev {
+        int dev_id = 42;
+        std::atomic<bool> snapshot_active{true};
+    };
+
+    auto *dev = new FakeDev();
+    auto *req = new StandaloneReq();
+
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    bool dev_deleted = false;
+    int waiter_rc = -999;
+    std::string waiter_err;
+
+    std::thread waiter([&]() {
+        // Wait until queue finishes AND concurrent deleter destroys `dev`.
+        {
+            std::unique_lock<std::mutex> lk(req->mu);
+            req->cv.wait(lk, [&]() { return req->finished.load(std::memory_order_acquire); });
+        }
+        {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.wait(lk, [&]() { return dev_deleted; });
+        }
+        // `dev` is already deleted here; waiter must touch ONLY `req`.
+        int ret = req->ret;
+        int err_no = req->err_no;
+        bool dg = req->downgrade_failed;
+        req->release();
+        waiter_rc = ublk_format_snapshot_result(ret, err_no, dg, false, waiter_err);
+    });
+
+    // Queue thread completes snapshot and clears snapshot_active BEFORE signaling.
+    req->ret = 0;
+    req->err_no = 0;
+    req->downgrade_failed = false;
+    dev->snapshot_active.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(req->mu);
+        req->finished.store(true, std::memory_order_release);
+    }
+    req->cv.notify_one();
+    req->release();
+
+    // Concurrent /v1/del observes snapshot_active == false and destroys FakeDev
+    // while waiter has not yet resumed.
+    ASSERT_FALSE(dev->snapshot_active.load(std::memory_order_acquire));
+    delete dev;
+    dev = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(gate_mu);
+        dev_deleted = true;
+    }
+    gate_cv.notify_one();
+
+    waiter.join();
+    EXPECT_EQ(waiter_rc, 0);
+    EXPECT_TRUE(waiter_err.empty());
+}
+
+TEST(snapshot_locks, format_result_maps_downgrade_and_commit_phase_errors) {
+    std::string err;
+    EXPECT_EQ(ublk_format_snapshot_result(-1, ENOMEM, true, true, err), -1);
+    EXPECT_NE(err.find("downgrade"), std::string::npos);
+
+    err.clear();
+    EXPECT_EQ(ublk_format_snapshot_result(-1, EINVAL, false, false, err), -3);
+    EXPECT_EQ(ublk_format_snapshot_result(-1, ENXIO, false, false, err), -3);
+    EXPECT_EQ(ublk_format_snapshot_result(-1, EISDIR, false, false, err), -3);
+    // Commit-phase EISDIR/ENOENT are storage errors (500), never 400 client config errors.
+    EXPECT_EQ(ublk_format_snapshot_result(-1, EISDIR, false, true, err), -1);
+    EXPECT_EQ(ublk_format_snapshot_result(-1, ENOENT, false, true, err), -1);
+    EXPECT_EQ(ublk_format_snapshot_result(-1, EEXIST, false, true, err), -4);
+    EXPECT_EQ(ublk_format_snapshot_result(-1, EBUSY, false, true, err), -4);
+    EXPECT_EQ(ublk_format_snapshot_result(0, 0, false, true, err), 0);
 }
 

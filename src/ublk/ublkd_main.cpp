@@ -54,7 +54,7 @@
 
 class UblkdServer : public photon::net::http::HTTPHandler {
 public:
-    enum class DevState { running, resizing, stopping };
+    enum class DevState { running, resizing, snapshotting, stopping };
 
     struct DevEntry {
         std::unique_ptr<UblkDevice> dev;
@@ -139,6 +139,8 @@ public:
             handle_release(body, code, msg);
         } else if (target == "/v1/resize" && req.verb() == photon::net::http::Verb::POST) {
             handle_resize(body, code, msg);
+        } else if (target == "/v1/snapshot" && req.verb() == photon::net::http::Verb::POST) {
+            handle_snapshot(body, code, msg);
         } else if (target == "/v1/list") {
             handle_list(code, msg);
         } else if (target == "/v1/pool") {
@@ -182,6 +184,8 @@ private:
         switch (state) {
         case DevState::resizing:
             return "resizing";
+        case DevState::snapshotting:
+            return "snapshotting";
         case DevState::stopping:
             return "stopping";
         default:
@@ -189,15 +193,25 @@ private:
         }
     }
 
+    static DevState effective_state(const DevEntry &entry) {
+        if (entry.state == DevState::running && entry.dev &&
+            entry.dev->snapshot_in_progress())
+            return DevState::snapshotting;
+        return entry.state;
+    }
+
     static bool reject_if_busy(const DevEntry &entry, int id, int &code,
                                std::string &msg) {
-        if (entry.state == DevState::running)
+        DevState st = effective_state(entry);
+        if (st == DevState::running)
             return false;
         code = 409;
-        msg = ublkd_msg_error("device " + std::to_string(id) +
-                              (entry.state == DevState::resizing
-                                   ? " is being resized; retry"
-                                   : " is being torn down"));
+        const char *reason = (st == DevState::resizing)
+                                 ? " is being resized; retry"
+                             : (st == DevState::snapshotting)
+                                 ? " is being snapshotted; retry"
+                                 : " is being torn down";
+        msg = ublkd_msg_error("device " + std::to_string(id) + reason);
         return true;
     }
 
@@ -210,8 +224,8 @@ private:
             return;
         }
         // Per-image in-flight guard. Note: the same-image RW race is already
-        // closed by the inst0 flock (LOCK_EX excludes between fds of one
-        // process too); this guard is UX -- reject the
+        // closed by the host-level OFD config lock (F_WRLCK excludes between
+        // fds of one process too); this guard is UX -- reject the
         // duplicate immediately instead of failing it after seconds of work.
         char resolved[PATH_MAX];
         if (realpath(areq.config.c_str(), resolved) == nullptr) {
@@ -228,14 +242,24 @@ private:
 
         auto dev = std::make_unique<UblkDevice>(service_);
         UblkDeviceOpts opts;
-        opts.image_config_path = areq.config;
+        opts.image_config_path = resolved;
         opts.dev_id = areq.dev_id;
         opts.queue_depth = areq.queue_depth;
-        // cache tree is shared daemon-wide; cache_dir here only tells the
-        // device where the cross-process RW image locks live
+        // cache tree is shared daemon-wide; image/layer OFD locks live under
+        // OVERLAYBD_UBLK_LOCK_DIR independently of --cache-dir
         opts.cache_dir = cache_base_;
-        int ret = dev->start(opts);
+        int ret = dev->start(opts, true);
         adds_in_flight_.erase(resolved);
+        if (ret == -3) {
+            code = 400;
+            msg = ublkd_msg_error("invalid image config file");
+            return;
+        }
+        if (ret == -2) {
+            code = 409;
+            msg = ublkd_msg_error("image or layer is already locked by another device");
+            return;
+        }
         if (ret != 0) {
             code = 500;
             msg = ublkd_msg_error("device failed to start (see daemon log)");
@@ -244,10 +268,10 @@ private:
         int id = dev->dev_id();
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
-        entry.config = areq.config;
+        entry.config = resolved;
         code = 200;
         msg = ublkd_msg_added(id, "/dev/ublkb" + std::to_string(id));
-        LOG_INFO("ublkd: added /dev/ublkb` image `", id, areq.config.c_str());
+        LOG_INFO("ublkd: added /dev/ublkb` image `", id, resolved);
     }
 
     void handle_del(const std::string &body, int &code, std::string &msg) {
@@ -317,7 +341,48 @@ private:
             msg = ublkd_msg_ok();
             LOG_INFO("ublkd: resized dev ` to ` GB", rreq.dev_id, rreq.size_gb);
         } else {
-            code = (r == -2) ? 501 : (r == -3) ? 400 : 500;
+            code = (r == -2) ? 501 : (r == -3) ? 400 : (r == -4) ? 409 : 500;
+            msg = ublkd_msg_error(err);
+        }
+    }
+
+    void handle_snapshot(const std::string &body, int &code, std::string &msg) {
+        UblkdSnapshotRequest sreq;
+        std::string err;
+        if (ublkd_parse_snapshot(body, sreq, err) != 0) {
+            code = 400;
+            msg = ublkd_msg_error(err);
+            return;
+        }
+        auto it = devices_.find(sreq.dev_id);
+        if (it == devices_.end()) {
+            code = 404;
+            msg = ublkd_msg_error("no such device: " + std::to_string(sreq.dev_id));
+            return;
+        }
+        if (it->second.mode_shared) {
+            code = 409;
+            msg = ublkd_msg_error("device " + std::to_string(sreq.dev_id) +
+                                  " is shared; snapshot applies to exclusive writable devices only");
+            return;
+        }
+        if (reject_if_busy(it->second, sreq.dev_id, code, msg))
+            return;
+        // Keep entry.state == snapshotting while this coroutine is active so
+        // /v1/del and /v1/release cannot destroy UblkDevice across the window
+        // after queue_loop clears snapshot_active_ and before this waiter
+        // resumes; effective_state() also observes dev->snapshot_in_progress()
+        // so an early ESHUTDOWN unwind still tracks queue_loop completion.
+        it->second.state = DevState::snapshotting;
+        DEFER(it->second.state = DevState::running);
+        int r = it->second.dev->snapshot(sreq.config, err);
+        if (r == 0) {
+            code = 200;
+            msg = ublkd_msg_ok();
+            LOG_INFO("ublkd: snapshotted dev ` using config `", sreq.dev_id,
+                     sreq.config.c_str());
+        } else {
+            code = (r == -3) ? 400 : (r == -4) ? 409 : 500;
             msg = ublkd_msg_error(err);
         }
     }
@@ -330,7 +395,7 @@ private:
             info.dev_path = "/dev/ublkb" + std::to_string(kv.first);
             info.config = kv.second.config;
             info.writable = kv.second.dev->writable();
-            info.state = state_name(kv.second.state);
+            info.state = state_name(effective_state(kv.second));
             info.mode = kv.second.mode_shared ? "shared" : "exclusive";
             info.refcount = kv.second.mode_shared ? kv.second.refcount : 0;
             infos.push_back(std::move(info));
@@ -402,21 +467,86 @@ private:
         bool from_pool = false;
         int pool_slot = -1;
         if (!shared && pool_low_ > 0 && !pool_idle_.empty()) {
-            ImageFile *real = service_->create_image_file(areq.config.c_str(),
-                                                         next_dev_tag());
-            if (real == nullptr) {
+            // Acquire the same host-level per-image + per-upper RW exclusion
+            // lock that UblkDevice::start() takes, BEFORE opening the tenant
+            // image, and open the exact validated/locked bytes (zero TOCTOU).
+            UblkRwLock lease_lock;
+            std::string locked_json, locked_path;
+            int lock_r = ublk_acquire_rw_image_lock(cache_base_, resolved, lease_lock,
+                                                    &locked_json, &locked_path, true, true);
+            if (lock_r == -3) {
                 adds_in_flight_.erase(resolved);
-                code = 500;
-                msg = ublkd_msg_error("cannot open image (see daemon log)");
+                code = 400;
+                msg = ublkd_msg_error("invalid image config file");
                 return;
             }
-            UblkDevice *pooled = take_pooled(real, &pool_slot);
+            if (lock_r == -2) {
+                adds_in_flight_.erase(resolved);
+                code = 409;
+                msg = ublkd_msg_error("image or layer is already locked by another device");
+                return;
+            }
+            if (lock_r != 0) {
+                adds_in_flight_.erase(resolved);
+                code = 500;
+                msg = ublkd_msg_error("cannot lock writable image (see daemon log)");
+                return;
+            }
+            std::vector<std::string> opened_upper_ino_keys;
+            auto before_open_upper = [&](const struct stat &data_st,
+                                         const struct stat &idx_st) -> int {
+                return ublk_lock_open_upper_inodes(lease_lock, data_st, idx_st,
+                                                   &opened_upper_ino_keys);
+            };
+            ImageService::PrevalidatedUndo expected_undo;
+            expected_undo.enforced = lease_lock.prevalidated_undo.enforced;
+            expected_undo.has_pending = lease_lock.prevalidated_undo.has_pending;
+            expected_undo.has_undo = lease_lock.prevalidated_undo.has_undo;
+            expected_undo.has_pair = lease_lock.prevalidated_undo.has_pair;
+            expected_undo.pending_dev = lease_lock.prevalidated_undo.pending_dev;
+            expected_undo.pending_ino = lease_lock.prevalidated_undo.pending_ino;
+            expected_undo.undo_dev = lease_lock.prevalidated_undo.undo_dev;
+            expected_undo.undo_ino = lease_lock.prevalidated_undo.undo_ino;
+            expected_undo.recorded = lease_lock.prevalidated_undo.recorded;
+            expected_undo.move_to = lease_lock.prevalidated_undo.move_to;
+            expected_undo.has_id = lease_lock.prevalidated_undo.has_id;
+            expected_undo.file_dev = lease_lock.prevalidated_undo.file_dev;
+            expected_undo.file_ino = lease_lock.prevalidated_undo.file_ino;
+            errno = 0;
+            ImageFile *real = service_->create_image_file_from_bytes(
+                locked_path.c_str(), locked_json, next_dev_tag(),
+                before_open_upper, &expected_undo);
+            if (real == nullptr) {
+                int open_errno = errno;
+                adds_in_flight_.erase(resolved);
+                if (open_errno == EINVAL) {
+                    code = 400;
+                    msg = ublkd_msg_error("invalid image config file");
+                } else if (open_errno == EEXIST || open_errno == EBUSY) {
+                    code = 409;
+                    msg = ublkd_msg_error("image or layer is already locked or conflicts");
+                } else {
+                    code = 500;
+                    msg = ublkd_msg_error("cannot open image (see daemon log)");
+                }
+                return;
+            }
+            int fin_r = ublk_finalize_rw_image_lock(locked_json, lease_lock,
+                                                    opened_upper_ino_keys);
+            if (fin_r != 0) {
+                delete real;
+                adds_in_flight_.erase(resolved);
+                code = 500;
+                msg = ublkd_msg_error("cannot finalize writable image lock (see daemon log)");
+                return;
+            }
+            UblkDevice *pooled = take_pooled(real, lease_lock, &pool_slot);
             if (pooled != nullptr) {
                 dev.reset(pooled);
                 from_pool = true;
                 pool_hits_++;
             } else {
-                delete real; // no pooled device matched; fall back to a new one
+                delete real; // no pooled device matched; lease_lock auto-releases
                 pool_misses_++;
             }
         } else if (!shared && pool_low_ > 0) {
@@ -426,9 +556,22 @@ private:
         if (!from_pool) {
             dev = std::make_unique<UblkDevice>(service_);
             UblkDeviceOpts opts;
-            opts.image_config_path = areq.config;
+            opts.image_config_path = resolved;
             opts.cache_dir = cache_base_;
-            if (dev->start(opts) != 0) {
+            int start_r = dev->start(opts, true);
+            if (start_r == -3) {
+                adds_in_flight_.erase(resolved);
+                code = 400;
+                msg = ublkd_msg_error("invalid image config file");
+                return;
+            }
+            if (start_r == -2) {
+                adds_in_flight_.erase(resolved);
+                code = 409;
+                msg = ublkd_msg_error("image or layer is already locked by another device");
+                return;
+            }
+            if (start_r != 0) {
                 adds_in_flight_.erase(resolved);
                 code = 500;
                 msg = ublkd_msg_error("device failed to start (see daemon log)");
@@ -450,7 +593,7 @@ private:
         int id = dev->dev_id();
         auto &entry = devices_[id];
         entry.dev = std::move(dev);
-        entry.config = areq.config;
+        entry.config = resolved;
         entry.mode_shared = shared;
         entry.refcount = 1;
         entry.pooled = from_pool;
@@ -462,7 +605,7 @@ private:
                                  shared ? "shared" : "exclusive", 1);
         LOG_INFO("ublkd: acquired /dev/ublkb` mode ` pooled ` image `", id,
                  shared ? "shared" : "exclusive", from_pool ? 1 : 0,
-                 areq.config.c_str());
+                 resolved);
     }
 
     void handle_release(const std::string &body, int &code, std::string &msg) {
@@ -491,15 +634,14 @@ private:
         // reject overlaps, then remove this entry from devices_ so a reused
         // dev_id cannot overwrite it.
         it->second.state = DevState::stopping;
-        if (it->second.mode_shared) {
-            char resolved[PATH_MAX];
-            if (realpath(it->second.config.c_str(), resolved) != nullptr)
-                shared_.erase(resolved);
-        }
+        if (it->second.mode_shared)
+            shared_.erase(it->second.config);
         DevEntry entry = std::move(it->second);
         devices_.erase(it);
         // last reference (or an exclusive lease): back to the pool if it came
-        // from there and can be recycled safely, otherwise tear it down
+        // from there and can be recycled safely, otherwise tear it down.
+        // Release the tenant RW image lock only after the tenant ImageFile has
+        // been swapped out / closed.
         if (entry.pooled && return_to_pool(id, entry)) {
             code = 200;
             msg = ublkd_msg_released(0);
@@ -526,7 +668,9 @@ private:
     // hot-swap the image in. Returns nullptr when nothing matches (caller
     // falls back to creating a device). Ownership of `real` transfers on
     // success; on failure the caller releases it.
-    UblkDevice *take_pooled(ImageFile *real, int *slot_out) {
+    UblkDevice *take_pooled(ImageFile *real, UblkRwLock &lease_lock, int *slot_out) {
+        if (real->read_only) // first version pools writable devices only
+            return nullptr;
         for (auto it = pool_idle_.begin(); it != pool_idle_.end(); ++it) {
             UblkDevice *cand = it->dev;
             // fixed-at-creation attributes must match (see the pool key)
@@ -554,6 +698,7 @@ private:
                 free_slots_.push_back(slot);
                 return nullptr;
             }
+            cand->attach_tenant_lock(std::move(lease_lock));
             *slot_out = slot;
             delete old_target;
             delete old_file; // placeholder image released
@@ -582,7 +727,22 @@ private:
         if (ublk_pool_placeholder(placeholder_dir(), pool_size_gb_, entry.pool_slot,
                                   ph_config) != 0)
             return false;
-        ImageFile *ph = service_->create_image_file(ph_config.c_str(), next_dev_tag());
+        UblkDevice *dev = entry.dev.get();
+        std::string ph_json;
+        if (dev->reopen_placeholder_config(ph_config, ph_json) != 0)
+            return false;
+        std::vector<std::string> opened_ph_inos;
+        auto before_open_ph = [&](const struct stat &data_st,
+                                  const struct stat &idx_st) -> int {
+            return dev->lock_base_upper_inodes(data_st, idx_st, &opened_ph_inos);
+        };
+        ImageService::PrevalidatedUndo ph_undo;
+        ph_undo.enforced = true;
+        ph_undo.has_pending = false;
+        ph_undo.has_undo = false;
+        ph_undo.has_pair = false;
+        ImageFile *ph = service_->create_image_file_from_bytes(
+            ph_config.c_str(), ph_json, next_dev_tag(), before_open_ph, &ph_undo);
         if (ph == nullptr)
             return false;
         ImageFile *old_file = nullptr;
@@ -590,7 +750,6 @@ private:
         auto *ph_target = ublk_make_image_target(ph);
         // Keep the active entry valid while swap_image yields: /v1/list
         // may inspect this stopping device before recycling completes.
-        UblkDevice *dev = entry.dev.get();
         if (dev->swap_image(ph, ph_target, &old_file, &old_target) != 0) {
             delete ph_target;
             delete ph;
@@ -598,6 +757,8 @@ private:
         }
         delete old_target;
         delete old_file; // the tenant's image
+        dev->finalize_base_upper_locks(ph_json, opened_ph_inos);
+        dev->detach_tenant_lock();
         // Other releases or maintenance may fill the pool while swap yields.
         if ((int)pool_idle_.size() >= pool_high_)
             return false;
@@ -768,6 +929,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "overlaybd-ublkd: failed to create image service\n");
         return 1;
     }
+    service->on_switch_local_inode = &ublk_lock_local_inode_ro;
+    service->on_lock_result_inode = &ublk_lock_local_inode_rw;
+    service->on_lock_result_path = &ublk_lock_local_path_rw;
     // patched copy stays for the daemon's lifetime: create_image_file
     // re-parses this path for the global default download section
     // photon LOG prints adjacent string literals with quotes, keep one literal

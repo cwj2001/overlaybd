@@ -15,14 +15,20 @@
 */
 #pragma once
 
+#include "snapshot_locks.h"
+
 #include <atomic>
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <vector>
 
 // pidfiles (<dev_id>.pid, created by libublksrv) live here; `del` and `list`
 // discover overlaybd-ublk daemons through this directory only.
+// Host-level image config and layer OFD locks live under OVERLAYBD_UBLK_LOCK_DIR
+// so all CLI and daemon processes coordinate regardless of --cache-dir.
 #define OVERLAYBD_UBLK_RUN_DIR "/var/run/overlaybd-ublk"
+#define OVERLAYBD_UBLK_LOCK_DIR OVERLAYBD_UBLK_RUN_DIR "/locks"
 #define UBLK_CONTROL_DEV "/dev/ublk-control"
 
 struct UblkDeviceOpts {
@@ -68,6 +74,63 @@ int run_ublk_device(const UblkDeviceOpts &opts, int ready_fd);
 int ublk_daemon_setup_cache(const std::string &cache_base,
                             const std::string &service_config_path,
                             std::string &patched_config, int &lock_fd);
+
+struct stat;
+
+// Safely read a config file without blocking on FIFOs or exhausting memory on
+// special files: opens O_RDONLY | O_NONBLOCK | O_CLOEXEC, checks S_ISREG and
+// size <= 8 MiB, and reads full bytes into out.
+// Returns 0 = ok, -3 = invalid/unreadable client config, -1 = I/O error.
+int ublk_read_regular_config_file(const std::string &path, std::string &out,
+                                  std::string &err, struct stat *st_out = nullptr);
+
+// Host-level cross-process/in-process OFD locks shared across all daemons and
+// CLI processes regardless of --cache-dir: locks the canonical config path,
+// journal directory entries (path_* + parent-dir dentry_*), and opened config
+// inode BEFORE reading authoritative JSON bytes (F_RDLCK for RO; F_WRLCK +
+// legacy inst0 flock BEFORE authoritative re-read for RW), then acquires
+// F_RDLCK on local lowers (including lower.dir candidates), F_WRLCK on
+// writable upper paths/inodes and any pending .snapshot.undo recovery targets
+// (recording the exact prevalidated undo plan), and fast-fail probes
+// resultFile against active locks (live resultFile locks are acquired inside
+// set_result_file() across create+write).
+// Returns 0 = ok, -2 = already locked, -3 = invalid config file, -1 = error.
+int ublk_acquire_rw_image_lock(const std::string &cache_base,
+                               const std::string &image_config_path,
+                               UblkRwLock &lock_out,
+                               std::string *image_json_out = nullptr,
+                               std::string *resolved_path_out = nullptr,
+                               bool take_legacy_inst0_flock = true,
+                               bool path_already_resolved = false);
+// Retire recovery-only path_*/dentry_* keys and any pre-recovery upper ino_*
+// keys not among the exact opened upper fds recorded in opened_upper_ino_keys
+// (zero post-open stat() calls).
+// Returns 0 = ok, -1 = error.
+int ublk_finalize_rw_image_lock(const std::string &image_json,
+                                UblkRwLock &lock_in_out,
+                                const std::vector<std::string> &opened_upper_ino_keys);
+// Acquire a host-level F_RDLCK on a local lower inode (used by ImageFile and
+// SwitchFile on exact open fds). Returns an owned fd (>= 0) on success, or -1
+// with errno == EBUSY on lock conflict.
+int ublk_lock_local_inode_ro(uint64_t dev, uint64_t ino);
+// Acquire a host-level F_WRLCK on a local inode (used by set_result_file and
+// snapshot journal/config commits on exact open fds). Returns owned fd or -1.
+int ublk_lock_local_inode_rw(uint64_t dev, uint64_t ino);
+// Acquire host-level F_WRLCK locks on BOTH layer_locks/path_* (canonical path)
+// and layer_locks/dentry_* (parent-dir (dev, ino) + basename) in deterministic
+// sorted order (used by set_result_file before openat(O_CREAT) so neither
+// uncreated parent dirs nor bind-mount aliases can bypass locking).
+// Returns 0 with owned fds populated, or -1 with errno == EBUSY on conflict.
+int ublk_lock_local_path_rw(const std::string &canon_path, uint64_t dir_dev,
+                            uint64_t dir_ino, const std::string &base,
+                            int &path_fd_out, int &dentry_fd_out);
+// Lock the exact open upper fd inodes (F_WRLCK) into rw.upper_lock BEFORE
+// LSMT::open_file_rw() / open_warpfile_rw() can probe or truncate them, and
+// append their ino_* keys to opened_keys_out if provided.
+// Returns 0 on success, or -1 with errno == EBUSY on lock conflict.
+int ublk_lock_open_upper_inodes(UblkRwLock &rw, const struct stat &data_st,
+                                const struct stat &idx_st,
+                                std::vector<std::string> *opened_keys_out = nullptr);
 
 // Kernel-view device access for del/list:
 // STOP/DEL are per-dev_id control commands that any root process may send
@@ -120,11 +183,13 @@ public:
     // CLI blocking path: init_service + start + readiness + wait + teardown.
     int run(const UblkDeviceOpts &opts, int ready_fd);
 
-    // Daemon path. start() brings the device up (0 = ready, dev_id() valid);
+    // Daemon path. start() brings the device up (0 = ready, dev_id() valid;
+    // -2 = image or layer already locked by another device/process;
+    // -3 = invalid config file; -1 = error);
     // a partial device is cleaned up internally on failure (no leftovers in
     // the kernel). wait() blocks until the queue exits and releases the
     // queue/dev resources; teardown() deletes the ublk device and the image.
-    int start(const UblkDeviceOpts &opts);
+    int start(const UblkDeviceOpts &opts, bool path_already_resolved = false);
     void wait();
     void stop(); // request stop; safe from a photon signal coroutine
     void teardown();
@@ -133,8 +198,35 @@ public:
     // + kernel layer (UBLK_U_CMD_UPDATE_SIZE). Writable images only; the
     // kernel must support UBLK_F_UPDATE_SIZE (mainline >= 6.11).
     // Returns 0 = ok; -1 = internal error; -2 = kernel lacks the feature;
-    // -3 = invalid request (read-only device / shrink). err says why.
+    // -3 = invalid request (read-only device / shrink); -4 = busy (snapshot
+    // in progress). err says why.
     int resize(uint64_t new_size_bytes, bool resize_fs, std::string &err);
+
+    // Live snapshot (restack): seals the active writable upper layer into a
+    // read-only lower and opens a fresh upper according to new_config_path.
+    // Executed on the queue thread while inflight == 0 (with new CQE reaping
+    // paused during drain), so no concurrent I/O can race hybrid/sparse writes
+    // or LSMT restack.
+    // Returns 0 = ok; -1 = internal error; -3 = invalid request (read-only
+    // device / invalid config); -4 = busy/conflict (in-flight I/O drain timed
+    // out, upper already locked, or previous snapshot record unresolved).
+    int snapshot(const std::string &new_config_path, std::string &err);
+    bool snapshot_in_progress() const {
+        return snapshot_active_.load(std::memory_order_acquire);
+    }
+
+    // Attach/detach tenant RW lock across warm-pool lease lifecycle while
+    // preserving the underlying placeholder lock in base_lock_.
+    void attach_tenant_lock(UblkRwLock &&lock);
+    void detach_tenant_lock();
+    // Guard reopening the placeholder config and upper layer when returning a
+    // pooled device to idle so a recreated/replaced placeholder cannot leak a
+    // stale config inode lock or truncate an active layer.
+    int reopen_placeholder_config(const std::string &ph_config, std::string &ph_json);
+    int lock_base_upper_inodes(const struct stat &data_st, const struct stat &idx_st,
+                               std::vector<std::string> *opened_keys_out = nullptr);
+    void finalize_base_upper_locks(const std::string &image_json,
+                                   const std::vector<std::string> &opened_upper_ino_keys);
 
     // Hot-swap the backing image (warm pool). The queue thread is the
     // only reader of the dispatch target and runs on a single photon vcpu,
@@ -164,7 +256,6 @@ private:
     int init_service(const UblkDeviceOpts &opts); // CLI path only
     void cleanup_failed_start(bool dev_added);    // no half-created device stays
     int setup_cache_root(const UblkDeviceOpts &opts, std::string &cache_root);
-    int acquire_rw_image_lock(const UblkDeviceOpts &opts); // daemon path only
     int claim_instance(const std::string &image_root, const std::string &inst,
                        std::string &cache_root);
     int set_dev_parameters();
@@ -179,19 +270,33 @@ private:
     // of swap_image, published to the queue thread through swap_pending_
     struct SwapRequest;
     std::atomic<SwapRequest *> swap_pending_{nullptr};
-    // Wakes the queue loop when a swap is posted: the loop otherwise sleeps up
-    // to a second on the ring fd, which would make a hot swap slower than
-    // creating a device from scratch. Cross-thread signalling goes through the
-    // eventfd only; the interrupt itself happens inside the queue thread's own
-    // vcpu (this photon build has no cross-vcpu safe_thread_interrupt).
+    // live-snapshot handshake with the queue thread; heap-allocated and
+    // refcounted between snapshot() and queue_loop(), published via snapshot_pending_
+    struct SnapshotRequest;
+    std::atomic<SnapshotRequest *> snapshot_pending_{nullptr};
+    // Wakes the queue loop when a swap or live snapshot is posted: the loop
+    // otherwise sleeps up to a second on the ring fd. Cross-thread signalling
+    // goes through the eventfd only; the interrupt itself happens inside the
+    // queue thread's own vcpu (this photon build has no cross-vcpu
+    // safe_thread_interrupt).
     int swap_efd_ = -1;
     struct ublksrv_ctrl_dev *ctrl_dev_ = nullptr;
     const struct ublksrv_dev *dev_ = nullptr;
     std::thread queue_thread_;
     std::atomic<bool> queue_exited_{false};
+    std::atomic<bool> snapshot_active_{false};
     bool stop_requested_ = false; // stop() was called (signal/daemon del)
     unsigned ring_flags_ = 0; // queue io_uring flags, probed in start()
-    int cache_lock_fd_ = -1; // held for the device's lifetime
+    int cache_lock_fd_ = -1; // CLI instance slot lock
+    UblkRwLock base_lock_;
+    UblkRwLock tenant_lock_;
+    bool has_tenant_lock_ = false;
+    bool preacquired_base_lock_ = false;
+    std::string preacquired_json_;
+    std::string preacquired_config_path_;
+    UblkRwLock &active_rw_lock() {
+        return has_tenant_lock_ ? tenant_lock_ : base_lock_;
+    }
     // human-readable reason of a failed bring-up; relayed to the add
     // command's console through the ready pipe (daemonized childs lose
     // stderr, and alog is not yet redirected during early setup)
