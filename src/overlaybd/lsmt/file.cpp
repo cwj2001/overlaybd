@@ -424,6 +424,13 @@ static int load_layer_info(IFile **src_files, size_t n, LayerInfo &layer, bool o
     return 0;
 }
 
+// Maximum logical mapping count whose 4 KiB-aligned padded compacted index
+// still fits within MAX_LSMT_RO_INDEX_SIZE (so both close_seal() and
+// overlaybd-commit --commit_sealed produce layers accepted by verify_ht()).
+static constexpr size_t MAX_SEAL_RO_INDEX_SIZE =
+    (MAX_LSMT_RO_INDEX_SIZE / (ALIGNMENT4K / sizeof(SegmentMapping))) *
+    (ALIGNMENT4K / sizeof(SegmentMapping));
+
 static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_size) {
     auto src_files = opt.src_files;
     auto commit_args = opt.commit_args;
@@ -442,9 +449,12 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
         layer.parent_uuid.parse(commit_args->parent_uuid);
     }
     layer.len = commit_args->get_tag_len();
+    errno = 0;
     ssize_t ret = write_header_trailer(dest_file, true, true, true, 0, 0, layer);
-    if (ret < 0) {
-        LOG_ERRNO_RETURN(0, -1, "failed to write header.");
+    if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+        LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                         "failed to write full header (`/` bytes).", ret,
+                         static_cast<size_t>(HeaderTrailer::SPACE));
     }
     auto marray = ptr_array(opt.raw_index, opt.index_size);
     uint64_t moffset = HeaderTrailer::SPACE;
@@ -470,6 +480,10 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
 
     ALIGNED_MEM4K(raw, 4096);
     int N = ALIGNMENT4K / sizeof(SegmentMapping);
+    if (index_size > MAX_SEAL_RO_INDEX_SIZE)
+        LOG_ERROR_RETURN(EFBIG, -1,
+                         "compacted index size ` exceeds maximum `.",
+                         index_size, static_cast<size_t>(MAX_SEAL_RO_INDEX_SIZE));
     ssize_t p = 0;
     size_t padding = N - index_size % N;
     if ((ssize_t)padding < N) {
@@ -486,17 +500,26 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
     size_t writen = 0;
     while (p < (ssize_t)compact_index.size()) {
         memcpy(raw, &compact_index[p], ALIGNMENT4K);
+        errno = 0;
         ret = dest_file->write(raw, ALIGNMENT4K);
-        assert(ret == ALIGNMENT4K);
-        writen += ret;
+        if (ret != ALIGNMENT4K)
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write full compacted index block (`/` bytes).", ret,
+                             static_cast<size_t>(ALIGNMENT4K));
+        writen += static_cast<size_t>(ret);
         p += N;
     }
-    assert(writen == index_size * sizeof(SegmentMapping));
+    if (writen != index_size * sizeof(SegmentMapping))
+        LOG_ERROR_RETURN(EIO, -1, "short compacted index write (`/` bytes).", writen,
+                         index_size * sizeof(SegmentMapping));
     auto trailer_offset = dest_file->lseek(0, 2);
     LOG_DEBUG("trailer offset: `", trailer_offset);
+    errno = 0;
     ret = write_header_trailer(dest_file, false, true, true, index_offset, index_size, layer);
-    if (ret < 0)
-        LOG_ERROR_RETURN(0, -1, "failed to write trailer");
+    if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE))
+        LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                         "failed to write full trailer (`/` bytes)", ret,
+                         static_cast<size_t>(HeaderTrailer::SPACE));
     return 0;
 }
 
@@ -699,23 +722,35 @@ public:
         return nullptr;
     }
     virtual int fstat(struct stat *buf) override {
-        auto file = front_file();
-        if (!file)
-            LOG_ERROR_RETURN(ENOSYS, -1, "no underlying files found!");
+        auto do_fstat = [&]() -> int {
+            auto file = front_file();
+            if (!file)
+                LOG_ERROR_RETURN(ENOSYS, -1, "no underlying files found!");
 
-        auto ret = file->fstat(buf);
-        if (ret == 0) {
-            buf->st_blksize = ALIGNMENT;
-            buf->st_size = m_vsize;
-            buf->st_blocks = m_index->block_count();
-        }
-        return ret;
+            auto ret = file->fstat(buf);
+            if (ret == 0) {
+                buf->st_blksize = ALIGNMENT;
+                buf->st_size = m_vsize;
+                buf->st_blocks = m_index->block_count();
+            }
+            return ret;
+        };
+        if (!m_index_mutable)
+            return do_fstat();
+        photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
+        return do_fstat();
     }
     virtual IFileSystem *filesystem() override {
-        auto file = front_file();
-        if (!file)
-            LOG_ERROR_RETURN(ENOSYS, nullptr, "no underlying files found!");
-        return file->filesystem();
+        auto do_fs = [&]() -> IFileSystem * {
+            auto file = front_file();
+            if (!file)
+                LOG_ERROR_RETURN(ENOSYS, nullptr, "no underlying files found!");
+            return file->filesystem();
+        };
+        if (!m_index_mutable)
+            return do_fs();
+        photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
+        return do_fs();
     }
 
     UNIMPLEMENTED(int update_vsize(size_t vsize) override);
@@ -1066,7 +1101,10 @@ public:
             return hybrid_pwrite(buf, count, offset) == 0 ? (ssize_t)bytes : -1;
 
         Lock lock(m_rw_mtx);
-        m_vsize = max(m_vsize, count + offset);
+        if (count + offset > m_vsize) {
+            photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
+            m_vsize = max(m_vsize, count + offset);
+        }
         SegmentMapping m((uint64_t)offset / ALIGNMENT, (uint32_t)count / ALIGNMENT, 0);
         auto moffset = append(m_files[m_rw_tag], buf, count);
         if (moffset == 0)
@@ -1238,14 +1276,17 @@ public:
     }
 
     virtual int update_vsize(size_t vsize) override {
+        Lock _(m_rw_mtx);
+        photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
         LOG_INFO("update vsize for LSMTFile ", VALUE(vsize));
-        m_vsize = vsize;
         if (update_header_vsize(m_files[m_rw_tag], vsize) < 0) {
             LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
         }
         if (m_log && update_header_vsize(m_log->file(), vsize) < 0) {
+            update_header_vsize(m_files[m_rw_tag], m_vsize);
             LOG_ERROR_RETURN(0, -1, "failed to update index vsize");
         }
+        m_vsize = vsize;
         return 0;
     }
 
@@ -1276,23 +1317,32 @@ public:
         size_t index_size;
         {
             photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
-            mapping.reset(m_index0->dump(ALIGNMENT));
             index_size = m_index0->size();
+            if (index_size > MAX_SEAL_RO_INDEX_SIZE)
+                LOG_ERROR_RETURN(EFBIG, -1,
+                                 "index size ` exceeds MAX_SEAL_RO_INDEX_SIZE (`).",
+                                 index_size, static_cast<size_t>(MAX_SEAL_RO_INDEX_SIZE));
+            mapping.reset(m_index0->dump(ALIGNMENT));
         }
         uint64_t index_offset = m_files[m_rw_tag]->lseek(0, SEEK_END);
         ssize_t index_bytes = index_size * sizeof(SegmentMapping);
         index_bytes = (index_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+        errno = 0;
         auto ret = m_files[m_rw_tag]->pwrite(mapping.get(), index_bytes, index_offset);
         if (ret < index_bytes)
-            LOG_ERRNO_RETURN(0, -1, "failed to write index.");
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write index (`/` bytes).", ret, index_bytes);
 
         LayerInfo layer;
         if (load_layer_info(&m_files[m_rw_tag], 1, layer, true) != 0)
             return -1;
+        errno = 0;
         ret = write_header_trailer(m_files[m_rw_tag], false, true, true, index_offset, index_size,
                                    layer, index_offset + index_bytes);
-        if (ret < 0)
-            LOG_ERRNO_RETURN(0, -1, "failed to write trailer.");
+        if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE))
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write full trailer (`/` bytes).", ret,
+                             static_cast<size_t>(HeaderTrailer::SPACE));
         if (reopen_as) {
             auto new_index =
                 create_memory_index(mapping.release(), index_size,
@@ -1440,7 +1490,17 @@ public:
                              static_cast<int>(m_filetype),
                              upper ? static_cast<int>(upper->m_filetype) : -1);
         }
+        if (upper->m_index && upper->m_index->size() > 0) {
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "restack requires an empty upper layer (got ` existing mappings)",
+                             upper->m_index->size());
+        }
         Lock _(m_rw_mtx);
+        if (m_files.size() > static_cast<size_t>(MAX_STACK_LAYERS)) {
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "restack would exceed maximum lower layer count (` >= `)",
+                             m_files.size() - 1, MAX_STACK_LAYERS);
+        }
         if (flush_index_log() != 0)
             LOG_ERRNO_RETURN(0, -1, "flush index log before restack failed");
         photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
@@ -1597,15 +1657,37 @@ public:
     }
 
     virtual int update_vsize(size_t vsize) override {
+        Lock _(m_rw_mtx);
+        photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
         LOG_INFO("update vsize for LSMTSparseFile ", VALUE(vsize));
         if ((vsize % ALIGNMENT4K) != 0)
             LOG_ERROR_RETURN(EINVAL, -1, "sparse layer virtual size must be 4K aligned, got `",
                              vsize);
-        m_vsize = vsize;
-        if (update_header_vsize(m_files[m_rw_tag], vsize) < 0) {
-            LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
+        // Strip any trailing bytes left by an earlier aborted seal beyond the
+        // old virtual_size and extend EOF BEFORE updating the on-disk header
+        // so a failing ftruncate never leaves a larger header than live size.
+        if (vsize > m_vsize) {
+            if (m_files[m_rw_tag]->ftruncate(m_vsize + HeaderTrailer::SPACE) != 0)
+                LOG_ERRNO_RETURN(0, -1, "failed to clear sparse tail before resize");
+            if (m_files[m_rw_tag]->ftruncate(vsize + HeaderTrailer::SPACE) != 0)
+                LOG_ERRNO_RETURN(0, -1, "failed to extend sparse layer file");
+            if (update_header_vsize(m_files[m_rw_tag], vsize) < 0) {
+                int saved = errno;
+                m_files[m_rw_tag]->ftruncate(m_vsize + HeaderTrailer::SPACE);
+                errno = saved;
+                LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
+            }
+        } else {
+            if (update_header_vsize(m_files[m_rw_tag], vsize) < 0)
+                LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
+            if (m_files[m_rw_tag]->ftruncate(vsize + HeaderTrailer::SPACE) != 0) {
+                int saved = errno;
+                update_header_vsize(m_files[m_rw_tag], m_vsize);
+                errno = saved;
+                LOG_ERROR_RETURN(0, -1, "failed to shrink sparse layer file");
+            }
         }
-        m_files[m_rw_tag]->ftruncate(vsize + HeaderTrailer::SPACE);
+        m_vsize = vsize;
         return 0;
     }
 
@@ -1799,7 +1881,8 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
     auto ret = file->fstat(&stat);
     if (ret < 0)
         LOG_ERRNO_RETURN(0, nullptr, "failed to stat file.");
-    assert(trailer || pht->is_sparse_rw() == false);
+    if (!trailer && pht->is_sparse_rw())
+        LOG_ERROR_RETURN(EINVAL, nullptr, "sparse layer cannot be loaded as index");
     uint64_t index_bytes;
     if (trailer) {
         if (!pht->is_data_file())
@@ -1819,7 +1902,12 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
             LOG_ERROR_RETURN(0, nullptr, "file type or sealedness wrong");
         if (pht->index_offset != HeaderTrailer::SPACE)
             LOG_ERROR_RETURN(0, nullptr, "index offset wrong");
+        if ((uint64_t)stat.st_size < HeaderTrailer::SPACE)
+            LOG_ERROR_RETURN(EINVAL, nullptr, "index file smaller than LSMT header");
         index_bytes = stat.st_size - HeaderTrailer::SPACE;
+        if (index_bytes % sizeof(SegmentMapping) != 0)
+            LOG_ERROR_RETURN(EINVAL, nullptr, "invalid LSMT RW index file size: `",
+                             stat.st_size);
         pht->index_size = index_bytes / sizeof(SegmentMapping);
 
         if (pht->index_size > MAX_LSMT_INDEX_SIZE)
@@ -1828,11 +1916,15 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
     }
 
     SegmentMapping *ibuf = nullptr;
-    posix_memalign((void **)&ibuf, ALIGNMENT4K, pht->index_size * sizeof(*ibuf));
-    ret = file->pread(ibuf, index_bytes, pht->index_offset);
-    if (ret < (ssize_t)index_bytes) {
-        free(ibuf);
-        LOG_ERROR_RETURN(0, nullptr, "failed to read index.");
+    if (pht->index_size > 0) {
+        if (posix_memalign((void **)&ibuf, ALIGNMENT4K, index_bytes) != 0 || ibuf == nullptr)
+            LOG_ERROR_RETURN(ENOMEM, nullptr, "failed to allocate index buffer (` bytes).",
+                             index_bytes);
+        ret = file->pread(ibuf, index_bytes, pht->index_offset);
+        if (ret < (ssize_t)index_bytes) {
+            free(ibuf);
+            LOG_ERROR_RETURN(0, nullptr, "failed to read index.");
+        }
     }
 
     size_t index_size = 0;
@@ -1863,7 +1955,8 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
         *pheader_trailer = *pht;
 
     auto p = new SegmentMapping[index_size];
-    memcpy(p, ibuf, index_size * sizeof(*p));
+    if (index_size > 0)
+        memcpy(p, ibuf, index_size * sizeof(*p));
     free(ibuf);
     return p;
 }
@@ -1900,6 +1993,41 @@ IFileRO *open_file_ro(IFile *file, bool ownership) {
     return open_file_ro(file, ownership, true);
 }
 
+int inspect_rw_header(IFile *fdata, UpperHeaderInfo &out) {
+    if (!fdata)
+        LOG_ERROR_RETURN(EINVAL, -1, "null fdata pointer");
+    struct stat st = {};
+    if (fdata->fstat(&st) != 0)
+        LOG_ERRNO_RETURN(0, -1, "fstat data file failed.");
+    if ((uint64_t)st.st_size < HeaderTrailer::SPACE)
+        LOG_ERROR_RETURN(EINVAL, -1, "data file smaller than LSMT header: `", st.st_size);
+    ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
+    errno = 0;
+    auto pht = verify_ht(fdata, buf);
+    if (pht == nullptr)
+        LOG_ERROR_RETURN((errno != 0) ? errno : EINVAL, -1, "invalid LSMT data header.");
+    if (!pht->is_data_file())
+        LOG_ERROR_RETURN(EINVAL, -1, "file is not an LSMT data file.");
+    RWType rw_type = RWType::Append;
+    if (pht->get_rw_type(rw_type) != 0)
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid LSMT rwType flags.");
+    out.rw_type = rw_type;
+    out.virtual_size = pht->virtual_size;
+    out.sealed = pht->is_sealed();
+    if (!out.sealed && rw_type == RWType::Sparse &&
+        (uint64_t)st.st_size > pht->virtual_size + HeaderTrailer::SPACE) {
+        out.sealed = true;
+    }
+    if (!out.sealed && (uint64_t)st.st_size >= 2ULL * HeaderTrailer::SPACE) {
+        ALIGNED_MEM(tbuf, HeaderTrailer::SPACE, ALIGNMENT4K);
+        errno = 0;
+        auto trailer = verify_ht(fdata, tbuf, true, st.st_size);
+        if (trailer != nullptr && trailer->is_sealed())
+            out.sealed = true;
+    }
+    return 0;
+}
+
 IFileRW *open_file_rw(IFile *fdata, IFile *findex, bool ownership) {
     ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
     auto pht = verify_ht(fdata, buf);
@@ -1918,9 +2046,11 @@ IFileRW *open_file_rw(IFile *fdata, IFile *findex, bool ownership) {
     IMemoryIndex0 *pi = nullptr;
     HeaderTrailer ht;
     if (rw_type != RWType::Sparse) {
+        errno = 0;
         auto p = do_load_index(findex, &ht, false);
         if (!p) {
-            LOG_ERROR_RETURN(EIO, nullptr, "failed to load index from file.");
+            LOG_ERROR_RETURN((errno != 0) ? errno : EINVAL, nullptr,
+                             "failed to load index from file.");
         }
         DEFER(delete[] p);
         pi = create_memory_index0(p, ht.index_size, HeaderTrailer::SPACE / ALIGNMENT,
@@ -2110,11 +2240,17 @@ IFileRW *open_warpfile_rw(IFile *findex, IFile *fsmeta_file, IFile *target_file,
     // TODO empty fsmeta or remoteData
     auto rst = new LSMTWarpFile;
     rst->m_files.resize(2);
-    LSMT::HeaderTrailer ht;
+    LSMT::HeaderTrailer ht = {};
     auto p = do_load_index(findex, &ht, false, 3);
+    if (!p) {
+        delete rst;
+        LOG_ERROR_RETURN((errno != 0) ? errno : EINVAL, nullptr,
+                         "failed to load warpfile rw index!");
+    }
+    DEFER(delete[] p);
     auto pi = create_memory_index0(p, ht.index_size, 0, -1);
     if (!pi) {
-        delete[] p;
+        delete rst;
         LOG_ERROR_RETURN(0, nullptr, "failed to create memory index!");
     }
     rst->m_index = pi;

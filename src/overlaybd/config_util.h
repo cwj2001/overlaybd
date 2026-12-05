@@ -22,6 +22,7 @@
 #include <rapidjson/pointer.h>
 #include <rapidjson/prettywriter.h>
 
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <type_traits>
@@ -65,7 +66,10 @@ public:
     }
 
     bool ParseJSONStream(const std::string &json_stream) {
-       
+        if (json_stream.find('\0') != std::string::npos) {
+            LOG_ERROR("error parse json: contains embedded NUL byte");
+            return false;
+        }
         if (Parse(json_stream.c_str()).HasParseError()) {
             LOG_ERROR("error parse json: `", json_stream);
             return false;
@@ -136,7 +140,8 @@ inline bool HasValidFields(Value &obj, std::initializer_list<FieldSpec> fields) 
         bool ok = false;
         switch (f.type) {
         case FieldType::String:
-            ok = v.IsString();
+            ok = v.IsString() &&
+                 ::memchr(v.GetString(), '\0', v.GetStringLength()) == nullptr;
             break;
         case FieldType::Uint64:
             ok = v.IsUint64();

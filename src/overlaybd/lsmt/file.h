@@ -137,6 +137,17 @@ enum class RWType : uint8_t {
     Sparse,
 };
 
+struct UpperHeaderInfo {
+    RWType rw_type = RWType::Append;
+    uint64_t virtual_size = 0;
+    bool sealed = false;
+};
+
+// Read-only probe of an existing LSMT data file's header (and EOF trailer if
+// present). Never modifies or truncates the file. Returns 0 on valid LSMT data
+// header, -1 (setting errno) otherwise.
+int inspect_rw_header(photon::fs::IFile *fdata, UpperHeaderInfo &out);
+
 // create a new writable LSMT file constitued by a data file and an index file,
 // optionally obtaining the ownerships of the underlying files,
 // thus they will be destructed automatically.

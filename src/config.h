@@ -140,6 +140,30 @@ struct ImageConfig : public ConfigUtils::Config {
         return true;
     }
     bool is_valid() { return is_valid(*this); }
+
+    bool has_layers() {
+        if (!is_valid())
+            return false;
+        if (HasMember("lowers") && (*this)["lowers"].IsArray()) {
+            size_t valid_lowers = 0;
+            for (auto &l : lowers()) {
+                if (!l.file().empty() || !l.dir().empty() || !l.digest().empty())
+                    valid_lowers++;
+            }
+            if (accelerationLayer()) {
+                if (valid_lowers >= 2)
+                    return true;
+            } else if (valid_lowers >= 1) {
+                return true;
+            }
+        }
+        if (HasMember("upper") && (*this)["upper"].IsObject()) {
+            auto u = upper();
+            if (!u.data().empty() && !u.index().empty())
+                return true;
+        }
+        return false;
+    }
 };
 
 struct P2PConfig : public ConfigUtils::Config {

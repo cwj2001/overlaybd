@@ -14,7 +14,10 @@
    limitations under the License.
 */
 #include "switch_file.h"
+#include <atomic>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <photon/common/alog.h>
 #include <photon/common/alog-audit.h>
 #include <photon/common/alog-stdstring.h>
@@ -28,11 +31,14 @@ using namespace std;
 using namespace photon::fs;
 
 #define FORWARD(func)                                                                              \
-    if (m_local_file != nullptr) {                                                                 \
-        return m_local_file->func;                                                                 \
-    } else {                                                                                       \
-        return m_file->func;                                                                       \
-    }
+    do {                                                                                           \
+        IFile *local_f = m_local_file.load(std::memory_order_acquire);                             \
+        if (local_f != nullptr) {                                                                  \
+            return local_f->func;                                                                  \
+        } else {                                                                                   \
+            return m_file->func;                                                                   \
+        }                                                                                          \
+    } while (0)
 
 
 // check if the `file` is zfile format
@@ -57,12 +63,14 @@ static IFile *try_open_zfile(IFile *file, bool verify, const char *file_path) {
 class SwitchFile : public ISwitchFile {
 public:
     IFile *m_file = nullptr;
-    IFile *m_local_file = nullptr;
+    std::atomic<IFile *> m_local_file{nullptr};
     std::string m_filepath;
+    std::function<int(uint64_t, uint64_t)> m_lock_fn;
+    int m_lock_fd = -1;
 
     SwitchFile(IFile *source, bool local = false, const char *filepath = nullptr) {
         if (local)
-            m_local_file = source;
+            m_local_file.store(source, std::memory_order_relaxed);
         else m_file = source;
 
         if (filepath != nullptr)
@@ -70,33 +78,91 @@ public:
     };
 
     ~SwitchFile() {
-        safe_delete(m_local_file);
+        IFile *local_f = m_local_file.exchange(nullptr, std::memory_order_acq_rel);
+        safe_delete(local_f);
         safe_delete(m_file);
+        if (m_lock_fd >= 0) {
+            ::close(m_lock_fd);
+            m_lock_fd = -1;
+        }
     }
 
-    void set_switch_file(const char *filepath) override {
-        m_filepath = filepath;
-        auto file = open_localfile_adaptor(m_filepath.c_str(), O_RDONLY, 0644, 0);
+    void set_local_inode_lock_fn(std::function<int(uint64_t, uint64_t)> fn) override {
+        m_lock_fn = std::move(fn);
+    }
+
+    int acquire_local_inode_lock(uint64_t dev, uint64_t ino, int &lock_fd_out) override {
+        lock_fd_out = -1;
+        if (!m_lock_fn)
+            return 0;
+        int fd = m_lock_fn(dev, ino);
+        if (fd < 0)
+            return -1;
+        lock_fd_out = fd;
+        return 0;
+    }
+
+    void switch_to_open_file(IFile *file, std::string target_path, int pre_lock_fd) {
         if (file == nullptr) {
-            LOG_ERROR("failed to open commit file, path: `", m_filepath);
+            if (pre_lock_fd >= 0)
+                ::close(pre_lock_fd);
             return;
+        }
+        int lock_fd = pre_lock_fd;
+        if (lock_fd < 0 && m_lock_fn) {
+            struct stat st = {};
+            if (file->fstat(&st) != 0) {
+                delete file;
+                LOG_ERROR("failed to fstat commit file, path: `", target_path);
+                return;
+            }
+            lock_fd = m_lock_fn(static_cast<uint64_t>(st.st_dev),
+                                static_cast<uint64_t>(st.st_ino));
+            if (lock_fd < 0) {
+                delete file;
+                LOG_WARN("refusing to switch to local commit file `: inode lock unavailable",
+                         target_path);
+                return;
+            }
         }
         auto tarfile = new_tar_file_adaptor(file);
         if (tarfile == nullptr) {
+            if (lock_fd >= 0)
+                ::close(lock_fd);
             delete file;
-            LOG_ERROR("failed to open commit file as tar file, path: `", m_filepath);
+            LOG_ERROR("failed to open commit file as tar file, path: `", target_path);
             return;
         }
         file = tarfile;
-        auto zfile = try_open_zfile(file, false, m_filepath.c_str());
+        auto zfile = try_open_zfile(file, false, target_path.c_str());
         if (zfile == nullptr) {
+            if (lock_fd >= 0)
+                ::close(lock_fd);
             delete file;
-            LOG_ERROR("failed to open commit file as zfile, path: `", m_filepath);
+            LOG_ERROR("failed to open commit file as zfile, path: `", target_path);
             return;
         }
         file = zfile;
+        m_filepath = std::move(target_path);
+        m_lock_fd = lock_fd;
         LOG_INFO("switch to localfile '`' success.", m_filepath);
-        m_local_file = file;
+        m_local_file.store(file, std::memory_order_release);
+    }
+
+    void set_switch_file(const char *filepath) override {
+        std::string target_path = filepath ? filepath : "";
+        auto file = open_localfile_adaptor(target_path.c_str(), O_RDONLY, 0644, 0);
+        if (file == nullptr) {
+            LOG_ERROR("failed to open commit file, path: `", target_path);
+            return;
+        }
+        switch_to_open_file(file, std::move(target_path), -1);
+    }
+
+    void set_switch_file(IFile *local_file, const char *filepath,
+                         int lock_fd = -1) override {
+        switch_to_open_file(local_file, filepath ? std::string(filepath) : std::string(),
+                            lock_fd);
     }
 
     virtual int close() override {
@@ -115,9 +181,10 @@ public:
         FORWARD(writev(iov, iovcnt));
     }
     virtual ssize_t pread(void *buf, size_t count, off_t offset) override {
-        if (m_local_file != nullptr) {
+        IFile *local_f = m_local_file.load(std::memory_order_acquire);
+        if (local_f != nullptr) {
             SCOPE_AUDIT_THRESHOLD(10UL * 1000, "file:pread", AU_FILEOP(m_filepath, offset, count));
-            return m_local_file->pread(buf, count, offset);
+            return local_f->pread(buf, count, offset);
         } else {
             return m_file->pread(buf, count, offset);
         }
