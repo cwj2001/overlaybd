@@ -1,0 +1,31 @@
+src/overlaybd/lsmt/test/test.cpp
+  s_634dd0012a9765::t_87cab7d6acbaba 2273,2276,2279
+  s_634dd0012a9765::t_7aa3417757ca1a 2084-2272,2274-2275,2277-2278,2280-2281
+src/overlaybd/lsmt/file.cpp
+  s_634dd0012a9765::t_b2cc806fe601f4 427-433,452,454-457,483-486,503,505-509,512-514,517,519-522,725-741,744-753,1104-1107,1279-1280,1286,1289,1321-1325,1330,1333-1334,1339,1342-1345,1493-1497,1499-1503,1660-1661,1666-1688,1690,1884-1885,1905-1906,1908-1910,1919-1927,1958-1959,1996-2030,2049,2052-2053,2243,2245-2250,2253
+src/overlaybd/lsmt/file.h
+  s_634dd0012a9765::t_6785ff01b391e9 140-150
+src/overlaybd/lsmt/index.cpp
+  s_634dd0012a9765::t_382ef499ff9808 1147,1166
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cf96ee719ddc9a4f67d4b2daf4d98fe181b11752",
+  "prompts": {},
+  "humans": {
+    "h_ccf8ab871ccace": {
+      "author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  },
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
