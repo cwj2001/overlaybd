@@ -136,6 +136,9 @@ int main(int argc, char **argv) {
         if (!upload_url.empty()) {
             LOG_INFO("enable upload. URL: `, upload_bs: `, tls_key_path: `, tls_cert_path: `", upload_url, upload_bs, tls_key_path, tls_cert_path);
             upload_builder = create_uploader(&zfile_args, rst, upload_url, cred_file_path, 2, upload_bs, tls_key_path, tls_cert_path);
+            if (upload_builder == nullptr) {
+                exit(-1);
+            }
             rst = upload_builder;
         }
         rst = ZFile::new_zfile_builder(rst, &zfile_args, false);
@@ -148,7 +151,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "failed to compact\n");
         exit(-1);
     }
-    rst->close();
+    if (rst->close() < 0) {
+        fprintf(stderr, "failed to close output file\n");
+        delete upload_builder;
+        exit(-1);
+    }
     string digest = "";
     if (upload_builder != nullptr && registry_uploader_fini(upload_builder, digest) != 0){
         fprintf(stderr, "failed to upload\n");

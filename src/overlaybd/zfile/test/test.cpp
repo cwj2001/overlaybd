@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <photon/photon.h>
 #include <photon/fs/localfs.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/fs/virtual-file.h>
 #include <photon/fs/aligned-file.h>
 #include <photon/thread/thread.h>
@@ -750,6 +751,39 @@ TEST_F(ZFileTest, index_compression_codec_boundaries) {
             EXPECT_EQ(builder.decompress_index_buffer(
                           encoded.data(), encoded.size(), restored.data(), count * 4 - 4), -1);
         }
+    }
+}
+
+TEST_F(ZFileTest, builder_propagates_backing_close_error) {
+    struct CloseFailFile : public photon::fs::ForwardFile_Ownership {
+        int close_errno = EIO;
+        explicit CloseFailFile(IFile *f) : photon::fs::ForwardFile_Ownership(f, true) {}
+        int close() override {
+            m_file->close();
+            errno = close_errno;
+            return -1;
+        }
+    };
+
+    for (int workers : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "workers=" << workers);
+        const std::string fn = "zfile-close-fail-" + std::to_string(workers);
+        DEFER(lfs->unlink(fn.c_str()));
+        auto raw = lfs->open(fn.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+        ASSERT_NE(raw, nullptr);
+        auto dst = unique_ptr<IFile>(new CloseFailFile(raw));
+
+        CompressOptions opt(CompressOptions::LZ4);
+        CompressArgs args(opt);
+        args.workers = workers;
+        auto builder = unique_ptr<IFile>(new_zfile_builder(dst.get(), &args, true));
+        ASSERT_NE(builder, nullptr);
+        std::vector<char> payload(16384, 'Z');
+        ASSERT_EQ(builder->write(payload.data(), payload.size()),
+                  static_cast<ssize_t>(payload.size()));
+        errno = 0;
+        EXPECT_EQ(builder->close(), -1);
+        EXPECT_EQ(errno, EIO);
     }
 }
 
