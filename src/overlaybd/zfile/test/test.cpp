@@ -19,6 +19,7 @@
 #include <gflags/gflags.h>
 #include <photon/photon.h>
 #include <photon/fs/localfs.h>
+#include <photon/fs/forwardfs.h>
 #include <photon/fs/virtual-file.h>
 #include <photon/fs/aligned-file.h>
 #include <photon/thread/thread.h>
@@ -750,6 +751,79 @@ TEST_F(ZFileTest, index_compression_codec_boundaries) {
             EXPECT_EQ(builder.decompress_index_buffer(
                           encoded.data(), encoded.size(), restored.data(), count * 4 - 4), -1);
         }
+    }
+}
+
+TEST_F(ZFileTest, builder_propagates_backing_close_error) {
+    struct CloseFailFile : public photon::fs::ForwardFile_Ownership {
+        int close_errno = EIO;
+        explicit CloseFailFile(IFile *f) : photon::fs::ForwardFile_Ownership(f, true) {}
+        int close() override {
+            m_file->close();
+            errno = close_errno;
+            return -1;
+        }
+    };
+
+    for (int workers : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "workers=" << workers);
+        const std::string fn = "zfile-close-fail-" + std::to_string(workers);
+        DEFER(lfs->unlink(fn.c_str()));
+        auto raw = lfs->open(fn.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+        ASSERT_NE(raw, nullptr);
+        auto dst = unique_ptr<IFile>(new CloseFailFile(raw));
+
+        CompressOptions opt(CompressOptions::LZ4);
+        CompressArgs args(opt);
+        args.workers = workers;
+        auto builder = unique_ptr<IFile>(new_zfile_builder(dst.get(), &args, true));
+        ASSERT_NE(builder, nullptr);
+        std::vector<char> payload(16384, 'Z');
+        ASSERT_EQ(builder->write(payload.data(), payload.size()),
+                  static_cast<ssize_t>(payload.size()));
+        errno = 0;
+        EXPECT_EQ(builder->close(), -1);
+        EXPECT_EQ(errno, EIO);
+    }
+}
+
+TEST_F(ZFileTest, builder_outlives_compress_args) {
+    for (int workers : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "workers=" << workers);
+        const std::string fn = "zfile-outlive-args-" + std::to_string(workers);
+        DEFER(lfs->unlink(fn.c_str()));
+        auto dst = unique_ptr<IFile>(lfs->open(fn.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644));
+        ASSERT_NE(dst, nullptr);
+
+        unique_ptr<IFile> builder;
+        {
+            CompressOptions opt(CompressOptions::LZ4);
+            opt.verify = 1;
+            CompressArgs args(opt);
+            args.workers = workers;
+            args.overwrite_header = true;
+            args.compress_index = true;
+            builder.reset(new_zfile_builder(dst.get(), &args, false));
+        }
+        ASSERT_NE(builder, nullptr);
+
+        std::vector<char> payload(16384);
+        for (size_t i = 0; i < payload.size(); ++i)
+            payload[i] = static_cast<char>((i * 31 + workers) & 0xff);
+        ASSERT_EQ(builder->write(payload.data(), payload.size()),
+                  static_cast<ssize_t>(payload.size()));
+        ASSERT_EQ(builder->close(), 0);
+        builder.reset();
+        ASSERT_EQ(dst->close(), 0);
+        dst.reset();
+
+        auto ro_raw = unique_ptr<IFile>(lfs->open(fn.c_str(), O_RDONLY));
+        ASSERT_NE(ro_raw, nullptr);
+        auto ro = unique_ptr<IFile>(zfile_open_ro(ro_raw.get(), true, false));
+        ASSERT_NE(ro, nullptr);
+        std::vector<char> got(payload.size(), 0);
+        ASSERT_EQ(ro->pread(got.data(), got.size(), 0), static_cast<ssize_t>(got.size()));
+        EXPECT_EQ(got, payload);
     }
 }
 

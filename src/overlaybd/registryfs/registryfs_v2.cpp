@@ -17,6 +17,7 @@
 #include "registryfs.h"
 
 
+#include <atomic>
 #include <cerrno>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -586,8 +587,9 @@ public:
     estring m_origin_upload_url, m_upload_url;
     ssize_t m_upload_chunk_size = 128 * 1024 * 1024;
     void *m_upload_buf;
-    off_t m_upload_pos = 0, m_write_pos = 0;
-    bool m_finished = false, m_failed = false;
+    off_t m_upload_pos = 0;
+    std::atomic<off_t> m_write_pos{0};
+    std::atomic<bool> m_finished{false}, m_failed{false};
     RegistryFSImpl_v2 *m_upload_fs;
     uint64_t m_http_client_ts = 0;
     std::string m_username, m_password;
@@ -616,11 +618,17 @@ public:
     }
 
     ~RegistryUploader() {
+        m_failed = true;
+        m_sem.signal(1);
+        if (m_upload_th.joinable()) {
+            m_upload_th.join();
+        }
     }
 
     int fsync() override {
         if (m_failed) {
-            m_upload_th.join();
+            if (m_upload_th.joinable())
+                m_upload_th.join();
             return -1;
         }
         // calc sha256 result
@@ -634,7 +642,8 @@ public:
 
         m_finished = true;
         m_sem.signal(1);
-        m_upload_th.join();
+        if (m_upload_th.joinable())
+            m_upload_th.join();
         if (m_failed) {
             return -1;
         }
@@ -790,7 +799,7 @@ public:
         m_init_sem.signal(1);
         while (!m_finished && !m_failed) {
             m_sem.wait(1);
-            while (m_write_pos > m_upload_pos + m_upload_chunk_size) {
+            while (m_write_pos > m_upload_pos + m_upload_chunk_size && !m_failed) {
                 m_upload_pos = upload_chunk(m_upload_pos, m_upload_chunk_size, "");
                 if (m_upload_pos < 0) {
                     if (retry--) {
@@ -818,6 +827,9 @@ public:
                 goto fail;
             }
         }
+
+        if (m_failed)
+            goto fail;
 
         // send complete
         m_upload_pos = upload_chunk(m_upload_pos, 0, m_sha256sum);
