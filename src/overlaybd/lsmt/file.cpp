@@ -15,6 +15,7 @@ limitations under the License.
 */
 #include "file.h"
 #include <cstdint>
+#include <limits>
 #include <string.h>
 #include <stdarg.h>
 #include <memory>
@@ -186,6 +187,9 @@ struct HeaderTrailer {
             memset(user_tag, 0, sizeof(user_tag));
             return 0;
         }
+        if (buf == nullptr) {
+            LOG_ERROR_RETURN(EINVAL, -1, "user tag buffer is null (len=`)", n);
+        }
         memcpy(user_tag, buf, n);
         return 0;
     }
@@ -234,6 +238,8 @@ static const char *rw_type_name(RWType type) {
 static int write_header_trailer(IFile *file, bool is_header, bool is_sealed, bool is_data_file,
                                 uint64_t index_offset, uint64_t index_size, const LayerInfo &args,
                                 off_t write_offset = -1) {
+    if (!file)
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid destination file for header/trailer");
     ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
     memset(buf, 0, HeaderTrailer::SPACE);
     auto pht = new (buf) HeaderTrailer;
@@ -334,9 +340,14 @@ static int is_zero_block(char *buf, size_t n) {
 
 static ssize_t pcopy(const CompactOptions &opt, const SegmentMapping &m, uint64_t moffset,
                      vector<SegmentMapping> &index) {
+    if (!opt.src_files || m.tag >= opt.n || !opt.src_files[m.tag] || !opt.commit_args ||
+        !opt.commit_args->as) {
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid compact source/destination file (tag=`, n=`)", m.tag,
+                         opt.n);
+    }
     auto offset = m.moffset * ALIGNMENT;
     auto count = m.length * ALIGNMENT;
-    auto bytes = 0;
+    size_t bytes = 0;
     const size_t BUFFER_SIZE = 32 * 1024;
     ALIGNED_MEM4K(buf, BUFFER_SIZE);
     ALIGNED_MEM4K(data, BUFFER_SIZE);
@@ -345,9 +356,12 @@ static ssize_t pcopy(const CompactOptions &opt, const SegmentMapping &m, uint64_
     while (count > 0) {
         ssize_t step = min((size_t)count, BUFFER_SIZE /* BUFFER_SIZE 32K */);
         LOG_DEBUG("read from src_file, offset: `, step: `", offset, step);
+        errno = 0;
         ssize_t ret = opt.src_files[m.tag]->pread(buf, step, offset);
-        if (ret < (ssize_t)step)
-            LOG_ERRNO_RETURN(0, -1, "failed to read from file");
+        if (ret != step) {
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to read from file (`/` bytes)", ret, step);
+        }
         auto zero_detected = -1;
         auto data_length = 0;
         auto prev_end = 0;
@@ -372,9 +386,12 @@ static ssize_t pcopy(const CompactOptions &opt, const SegmentMapping &m, uint64_
         /* write non-zeroed data */
         LOG_DEBUG("write valid data(size: `)", data_length);
         if (data_length) {
+            errno = 0;
             ret = opt.commit_args->as->write(data, data_length);
-            if (ret < (ssize_t)data_length)
-                LOG_ERROR_RETURN(0, -1, "failed to write to file");
+            if (ret != (ssize_t)data_length) {
+                LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                                 "failed to write to file (`/` bytes)", ret, data_length);
+            }
         }
         bytes += data_length;
         offset += step;
@@ -385,9 +402,10 @@ static ssize_t pcopy(const CompactOptions &opt, const SegmentMapping &m, uint64_
 
 static int load_layer_info(IFile **src_files, size_t n, LayerInfo &layer, bool oper_seal = false) {
     ALIGNED_MEM(buf_top, HeaderTrailer::SPACE, ALIGNMENT4K);
+    errno = 0;
     auto ret = src_files[0]->pread(buf_top, HeaderTrailer::SPACE, 0);
-    if (ret != HeaderTrailer::SPACE) {
-        LOG_ERROR_RETURN(0, -1, "read layer info failed.");
+    if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+        LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1, "read layer info failed.");
     }
     HeaderTrailer *pht = (HeaderTrailer *)buf_top;
     layer.virtual_size = pht->virtual_size;
@@ -397,9 +415,11 @@ static int load_layer_info(IFile **src_files, size_t n, LayerInfo &layer, bool o
     if (n != 1) {
         ALIGNED_MEM(buf_bottom, HeaderTrailer::SPACE, ALIGNMENT4K);
         //
+        errno = 0;
         auto ret = src_files[n - 1]->pread(buf_bottom, HeaderTrailer::SPACE, 0);
-        if (ret != HeaderTrailer::SPACE) {
-            LOG_ERROR_RETURN(0, -1, "read bottom info failed.");
+        if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "read bottom info failed.");
         }
         pht = (HeaderTrailer *)buf_bottom;
         if (layer.parent_uuid.parse(pht->parent_uuid) == 0) {
@@ -425,6 +445,10 @@ static int load_layer_info(IFile **src_files, size_t n, LayerInfo &layer, bool o
 }
 
 static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_size) {
+    if (!opt.commit_args || !opt.commit_args->as || !opt.src_files || opt.n == 0 ||
+        !opt.src_files[0]) {
+        LOG_ERROR_RETURN(EINVAL, -1, "invalid compact options.");
+    }
     auto src_files = opt.src_files;
     auto commit_args = opt.commit_args;
     auto dest_file = commit_args->as;
@@ -432,6 +456,8 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
     LayerInfo layer;
     if (load_layer_info(src_files, opt.n, layer) != 0)
         return -1;
+    if (opt.virtual_size > 0)
+        layer.virtual_size = opt.virtual_size;
     layer.rw_type = RWType::Append;
     layer.user_tag = commit_args->user_tag;
     layer.uuid.clear();
@@ -442,9 +468,12 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
         layer.parent_uuid.parse(commit_args->parent_uuid);
     }
     layer.len = commit_args->get_tag_len();
+    errno = 0;
     ssize_t ret = write_header_trailer(dest_file, true, true, true, 0, 0, layer);
-    if (ret < 0) {
-        LOG_ERRNO_RETURN(0, -1, "failed to write header.");
+    if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+        LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                         "failed to write full header (`/` bytes).", ret,
+                         static_cast<size_t>(HeaderTrailer::SPACE));
     }
     auto marray = ptr_array(opt.raw_index, opt.index_size);
     uint64_t moffset = HeaderTrailer::SPACE;
@@ -464,39 +493,59 @@ static int compact(const CompactOptions &opt, atomic_uint64_t &compacted_idx_siz
         moffset += ret;
     }
     uint64_t index_offset = moffset * ALIGNMENT;
-    auto index_size = compress_raw_index(&compact_index[0], compact_index.size());
+    auto index_size = compress_raw_index(compact_index.data(), compact_index.size());
     LOG_DEBUG("write index to dest_file `, size: `*`", dest_file, index_size,
               sizeof(SegmentMapping));
 
+    constexpr size_t N = ALIGNMENT4K / sizeof(SegmentMapping);
+    // verify_ht() rejects index_size > MAX_LSMT_RO_INDEX_SIZE; enforce the
+    // 4 KiB-padded limit before writing so committed layers stay reopenable.
+    static constexpr size_t MAX_COMPACT_RO_INDEX_SIZE =
+        (static_cast<size_t>(MAX_LSMT_RO_INDEX_SIZE) / N) * N;
+    if (index_size > MAX_COMPACT_RO_INDEX_SIZE) {
+        LOG_ERROR_RETURN(EFBIG, -1,
+                         "compacted index size ` exceeds padded RO limit (`).", index_size,
+                         MAX_COMPACT_RO_INDEX_SIZE);
+    }
     ALIGNED_MEM4K(raw, 4096);
-    int N = ALIGNMENT4K / sizeof(SegmentMapping);
-    ssize_t p = 0;
+    size_t p = 0;
     size_t padding = N - index_size % N;
-    if ((ssize_t)padding < N) {
+    if (padding < N) {
         compact_index.resize(index_size + padding);
         for (size_t i = index_size; i < index_size + padding; i++)
             compact_index[i] = SegmentMapping::invalid_mapping();
         LOG_DEBUG("index_count: `, (include padding: `), `", compact_index.size(), padding,
                   sizeof(SegmentMapping));
-        assert(compact_index.size() % N == 0);
         index_size += padding;
     } else {
         compact_index.resize(index_size);
     }
     size_t writen = 0;
-    while (p < (ssize_t)compact_index.size()) {
+    while (p < compact_index.size()) {
         memcpy(raw, &compact_index[p], ALIGNMENT4K);
+        errno = 0;
         ret = dest_file->write(raw, ALIGNMENT4K);
-        assert(ret == ALIGNMENT4K);
-        writen += ret;
+        if (ret != static_cast<ssize_t>(ALIGNMENT4K)) {
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write compacted index block (`/` bytes).", ret,
+                             static_cast<size_t>(ALIGNMENT4K));
+        }
+        writen += static_cast<size_t>(ret);
         p += N;
     }
-    assert(writen == index_size * sizeof(SegmentMapping));
+    if (writen != index_size * sizeof(SegmentMapping)) {
+        LOG_ERROR_RETURN(EIO, -1, "compacted index byte count mismatch (`/`).", writen,
+                         index_size * sizeof(SegmentMapping));
+    }
     auto trailer_offset = dest_file->lseek(0, 2);
     LOG_DEBUG("trailer offset: `", trailer_offset);
+    errno = 0;
     ret = write_header_trailer(dest_file, false, true, true, index_offset, index_size, layer);
-    if (ret < 0)
-        LOG_ERROR_RETURN(0, -1, "failed to write trailer");
+    if (ret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+        LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                         "failed to write full trailer (`/` bytes).", ret,
+                         static_cast<size_t>(HeaderTrailer::SPACE));
+    }
     return 0;
 }
 
@@ -723,12 +772,23 @@ public:
 
     // It can commit a RO file after close_seal()
     int commit(const CommitArgs &args) const override {
+        if (!args.as) {
+            LOG_ERROR_RETURN(EINVAL, -1, "invalid commit target.");
+        }
         if (m_files.size() > 1) {
             LOG_ERROR_RETURN(ENOTSUP, -1, "not supported: commit stacked files");
         }
+        if (m_files.empty() || !m_files[0] || !m_index) {
+            LOG_ERROR_RETURN(EINVAL, -1, "file is closed");
+        }
         ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
         // read file information in Trailer to check if it is a RW sealed file
+        errno = 0;
         auto pht = verify_ht(m_files[0], buf, true);
+        if (!pht) {
+            LOG_ERROR_RETURN(errno ? errno : EINVAL, -1,
+                             "failed to verify trailer before commit.");
+        }
         if (!pht->is_sealed()) {
             LOG_ERROR_RETURN(ENOTSUP, -1, "Commit a compacted LSMTReadonlyFile is not allowed.");
         }
@@ -1066,14 +1126,13 @@ public:
             return hybrid_pwrite(buf, count, offset) == 0 ? (ssize_t)bytes : -1;
 
         Lock lock(m_rw_mtx);
-        m_vsize = max(m_vsize, count + offset);
         SegmentMapping m((uint64_t)offset / ALIGNMENT, (uint32_t)count / ALIGNMENT, 0);
         auto moffset = append(m_files[m_rw_tag], buf, count);
         if (moffset == 0)
             return -1;
         m.moffset = (uint64_t)moffset / ALIGNMENT;
         m.tag = m_rw_tag;
-        if (commit_mapping(m, [&] { index_insert(m); }) != 0)
+        if (hybrid_insert(m) != 0)
             return -1;
         return bytes;
     }
@@ -1250,19 +1309,28 @@ public:
     }
 
     virtual int commit(const CommitArgs &args) const override {
-        if (m_files.size() > 1) {
-            LOG_ERROR_RETURN(ENOTSUP, -1, "not supported: commit stacked files");
+        if (!args.as) {
+            LOG_ERROR_RETURN(EINVAL, -1, "invalid commit target.");
         }
-
-        auto m_index0 = (IMemoryIndex0 *)m_index;
         unique_ptr<SegmentMapping[]> mapping;
         size_t index_size;
+        uint64_t vsize;
+        vector<IFile *> files;
         {
             photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
+            if (m_files.size() > 1) {
+                LOG_ERROR_RETURN(ENOTSUP, -1, "not supported: commit stacked files");
+            }
+            if (m_files.empty() || !m_index) {
+                LOG_ERROR_RETURN(EINVAL, -1, "file is closed");
+            }
+            auto m_index0 = (IMemoryIndex0 *)m_index;
             mapping.reset(m_index0->dump());
             index_size = m_index->size();
+            vsize = m_vsize;
+            files = m_files;
         }
-        CompactOptions opts(&m_files, mapping.get(), index_size, m_vsize, &args);
+        CompactOptions opts(&files, mapping.get(), index_size, vsize, &args);
 
         atomic_uint64_t _no_use_var(0);
         return compact(opts, _no_use_var);
@@ -1674,10 +1742,12 @@ public:
         return nwrite;
     }
 
-    size_t compact(CompactOptions &opts, size_t moffset, size_t &nindex) const {
-
+    ssize_t compact(CompactOptions &opts, size_t moffset, size_t &nindex) const {
+        if (!opts.commit_args || !opts.commit_args->as) {
+            LOG_ERROR_RETURN(EINVAL, -1, "invalid warpfile commit target.");
+        }
         auto dest_file = opts.commit_args->as;
-        auto marray = ptr_array(&opts.raw_index[0], opts.index_size);
+        auto marray = ptr_array(opts.raw_index, opts.index_size);
         vector<SegmentMapping> compact_index;
         size_t compacted_idx_size = 0;
         moffset /= ALIGNMENT;
@@ -1696,36 +1766,61 @@ public:
             }
             auto ret = pcopy(opts, m, moffset, compact_index);
             if (ret < 0)
-                return (int)ret;
+                return ret;
             moffset += ret;
         }
         uint64_t index_offset = moffset * ALIGNMENT;
-        auto index_size = compress_raw_index(&compact_index[0], compact_index.size());
+        auto index_size = compress_raw_index(compact_index.data(), compact_index.size());
+        if (index_size > MAX_LSMT_RO_INDEX_SIZE) {
+            LOG_ERROR_RETURN(EFBIG, -1,
+                             "warpfile compacted index size ` exceeds MAX_LSMT_RO_INDEX_SIZE (`).",
+                             index_size, static_cast<size_t>(MAX_LSMT_RO_INDEX_SIZE));
+        }
         LOG_DEBUG("write index to dest_file `, offset: `, size: `*`", dest_file, index_offset,
                   index_size, sizeof(SegmentMapping));
-        auto nwrite = dest_file->write(&compact_index[0], index_size * sizeof(SegmentMapping));
-        if (nwrite != (ssize_t)(index_size * sizeof(SegmentMapping))) {
-            LOG_ERRNO_RETURN(0, -1, "write index failed");
+        size_t index_bytes = index_size * sizeof(SegmentMapping);
+        if (index_bytes > 0) {
+            errno = 0;
+            auto nwrite = dest_file->write(compact_index.data(), index_bytes);
+            if (nwrite != static_cast<ssize_t>(index_bytes)) {
+                LOG_ERROR_RETURN((nwrite < 0 && errno != 0) ? errno : EIO, -1,
+                                 "write index failed (`/` bytes)", nwrite, index_bytes);
+            }
         }
         nindex = index_size;
         // auto pos = dest_file->lseek(0, SEEK_END);
-        auto pos = index_offset + index_size * sizeof(SegmentMapping);
+        uint64_t pos = index_offset + index_bytes;
+        if (pos > static_cast<uint64_t>(std::numeric_limits<ssize_t>::max())) {
+            LOG_ERROR_RETURN(EFBIG, -1, "warpfile output size overflow: `", pos);
+        }
         LOG_INFO("write index done, file_size: `", pos);
-        return pos;
+        return static_cast<ssize_t>(pos);
     }
 
     int commit(const CommitArgs &args) const override {
-        auto m_index0 = (IMemoryIndex0 *)m_index;
+        if (!args.as) {
+            LOG_ERROR_RETURN(EINVAL, -1, "invalid commit target.");
+        }
         unique_ptr<SegmentMapping[]> mapping;
         size_t raw_index_size;
+        uint64_t vsize;
+        vector<IFile *> files;
         {
             photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
+            if (m_files.empty() || !m_index) {
+                LOG_ERROR_RETURN(EINVAL, -1, "file is closed");
+            }
+            auto m_index0 = (IMemoryIndex0 *)m_index;
             mapping.reset(m_index0->dump());
             raw_index_size = m_index->size();
+            vsize = m_vsize;
+            files = m_files;
         }
-        CompactOptions opts(&m_files, mapping.get(), raw_index_size, m_vsize, &args);
+        CompactOptions opts(&files, mapping.get(), raw_index_size, vsize, &args);
         LayerInfo info;
-        info.virtual_size = m_vsize;
+        info.virtual_size = vsize;
+        info.user_tag = args.user_tag;
+        info.len = args.get_tag_len();
         info.uuid.clear();
         if (UUID::String::is_valid((args.uuid).c_str())) {
             LOG_INFO("set UUID: `", args.uuid.data);
@@ -1735,15 +1830,27 @@ public:
             LOG_INFO("set parent UUID: `", args.parent_uuid.data);
             info.parent_uuid.parse(args.parent_uuid);
         }
-        write_header_trailer(args.as, true, true, true, 0, 0, info);
+        errno = 0;
+        ssize_t wret = write_header_trailer(args.as, true, true, true, 0, 0, info);
+        if (wret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+            LOG_ERROR_RETURN((wret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write full warpfile header (`/` bytes)", wret,
+                             static_cast<size_t>(HeaderTrailer::SPACE));
+        }
         size_t index_size = 0, index_offset = 0;
         auto ret = compact(opts, HeaderTrailer::SPACE, index_size);
         if (ret < 0) {
             LOG_ERRNO_RETURN(0, -1, "compact data failed.");
         }
-        index_offset = ret - index_size * sizeof(SegmentMapping);
+        index_offset = static_cast<size_t>(ret) - index_size * sizeof(SegmentMapping);
         LOG_INFO("compact data success, dest_file size: `", ret);
-        write_header_trailer(args.as, false, true, true, index_offset, index_size, info);
+        errno = 0;
+        wret = write_header_trailer(args.as, false, true, true, index_offset, index_size, info);
+        if (wret != static_cast<ssize_t>(HeaderTrailer::SPACE)) {
+            LOG_ERROR_RETURN((wret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write full warpfile trailer (`/` bytes)", wret,
+                             static_cast<size_t>(HeaderTrailer::SPACE));
+        }
         return 0;
     }
 };
@@ -2336,14 +2443,17 @@ IFileRO *open_files_ro(IFile **files, size_t n, bool ownership) {
 }
 
 static int merge_files_ro(vector<IFile *> files, const CommitArgs &args) {
-    uint64_t vsize;
+    if (files.empty())
+        LOG_ERROR_RETURN(EINVAL, -1, "empty source file list for merge");
+    uint64_t vsize = 0;
     vector<UUID> files_uuid(files.size());
     auto pmi = unique_ptr<IMemoryIndex>(load_merge_index(files, files_uuid, vsize));
     if (!pmi)
         return -1;
 
     unique_ptr<SegmentMapping[]> ri(new SegmentMapping[pmi->size()]);
-    memcpy(ri.get(), pmi->buffer(), sizeof(ri[0]) * pmi->size());
+    if (pmi->size() > 0)
+        memcpy(ri.get(), pmi->buffer(), sizeof(ri[0]) * pmi->size());
     unique_ptr<char[]> DISCARD_BLOCK(new char[ALIGNMENT]);
 
     atomic_uint64_t _no_use_var(0);

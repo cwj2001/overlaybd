@@ -84,8 +84,17 @@ public:
         delete m_tar;
     }
 
+    void release_file() {
+        m_ownership = false;
+        m_closed = true;
+    }
+
     size_t read_header() {
-        if (!m_tar || m_tar->read_header() != 0) {
+        if (!m_tar) {
+            errno = m_init_errno ? m_init_errno : EIO;
+            LOG_ERRNO_RETURN(0, -1, "read tar header failed.");
+        }
+        if (m_tar->read_header() != 0) {
             LOG_ERRNO_RETURN(0, -1, "read tar header failed.");
         }
         m_size = m_tar->get_size();
@@ -171,20 +180,36 @@ public:
     }
 
     virtual int close() override {
+        if (m_closed)
+            return 0;
+        m_closed = true;
+        int hdr_ret = 0;
+        int hdr_errno = 0;
         if (is_new_tar()) {
             LOG_INFO("write header for tar file");
-            write_header_trailer();
+            if (write_header_trailer() < 0) {
+                hdr_ret = -1;
+                hdr_errno = errno ? errno : EIO;
+            }
         }
-        return m_file->close();
+        int close_ret = m_file->close();
+        if (hdr_ret < 0) {
+            errno = hdr_errno;
+            return -1;
+        }
+        return close_ret;
     }
 
 private:
     TarCore *m_tar = nullptr;
     off_t base_offset;
     size_t m_size;
+    bool m_closed = false;
+    int m_init_errno = 0;
     int write_header_trailer() {
         struct stat s;
-        m_file->fstat(&s);
+        if (m_file->fstat(&s) != 0)
+            LOG_ERRNO_RETURN(0, -1, "failed to stat tar backing file");
 
         char buf[3 * T_BLOCKSIZE];
         memset(buf, 0, 3 * T_BLOCKSIZE);
@@ -225,13 +250,24 @@ private:
         strncpy(th_buf->magic, TMAGIC, TMAGLEN);                        // magic
         int_to_oct(th_buf->crc_calc(), th_buf->chksum, 8);              // checksum
         // write header
-        m_file->pwrite(buf, 3 * T_BLOCKSIZE, 0);
+        errno = 0;
+        ssize_t wret = m_file->pwrite(buf, 3 * T_BLOCKSIZE, 0);
+        if (wret != 3 * T_BLOCKSIZE)
+            LOG_ERROR_RETURN((wret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write tar header (`/` bytes)", wret, 3 * T_BLOCKSIZE);
         // write trailer
         memset(th_buf, 0, T_BLOCKSIZE);
-        m_file->pwrite(th_buf, T_BLOCKSIZE,
-                       (s.st_size + 511) / T_BLOCKSIZE * T_BLOCKSIZE);
-        m_file->pwrite(th_buf, T_BLOCKSIZE,
-                       (s.st_size + 511) / T_BLOCKSIZE * T_BLOCKSIZE + T_BLOCKSIZE);
+        off_t trailer_pos = (s.st_size + 511) / T_BLOCKSIZE * T_BLOCKSIZE;
+        errno = 0;
+        wret = m_file->pwrite(th_buf, T_BLOCKSIZE, trailer_pos);
+        if (wret != T_BLOCKSIZE)
+            LOG_ERROR_RETURN((wret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write tar trailer block 1 (`/` bytes)", wret, T_BLOCKSIZE);
+        errno = 0;
+        wret = m_file->pwrite(th_buf, T_BLOCKSIZE, trailer_pos + T_BLOCKSIZE);
+        if (wret != T_BLOCKSIZE)
+            LOG_ERROR_RETURN((wret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write tar trailer block 2 (`/` bytes)", wret, T_BLOCKSIZE);
         return 0;
     }
 
@@ -254,7 +290,14 @@ private:
         strncpy(th_buf->magic, TMAGIC_EMPTY, TMAGLEN);          // magic
         int_to_oct_nonull(0, th_buf->size, 12);                 // size
         // write header
-        return (m_file->pwrite(buf, 3 * T_BLOCKSIZE, 0) == 3 * T_BLOCKSIZE);
+        errno = 0;
+        ssize_t wret = m_file->pwrite(buf, 3 * T_BLOCKSIZE, 0);
+        if (wret != 3 * T_BLOCKSIZE) {
+            m_init_errno = (wret < 0 && errno != 0) ? errno : EIO;
+            errno = m_init_errno;
+            return false;
+        }
+        return true;
     }
 
     bool is_new_tar() {
@@ -285,11 +328,29 @@ public:
 
     IFile *open(const char *pathname, int flags, mode_t mode) {
         IFile *file = m_fs->open(pathname, flags, mode);
-        return open_tar(file, flags);
+        if (!file)
+            return nullptr;
+        IFile *tar = open_tar(file, flags);
+        if (!tar) {
+            int saved = errno;
+            delete file;
+            errno = saved ? saved : EIO;
+            return nullptr;
+        }
+        return tar;
     }
     IFile *open(const char *pathname, int flags) {
         IFile *file = m_fs->open(pathname, flags);
-        return open_tar(file, flags);
+        if (!file)
+            return nullptr;
+        IFile *tar = open_tar(file, flags);
+        if (!tar) {
+            int saved = errno;
+            delete file;
+            errno = saved ? saved : EIO;
+            return nullptr;
+        }
+        return tar;
     }
 
 private:
@@ -301,7 +362,9 @@ private:
             return open_tar_file(file);
         }
         struct stat s;
-        file->fstat(&s);
+        if (file->fstat(&s) < 0) {
+            return nullptr;
+        }
         if (s.st_size == 0) {
             return new_tar_file(file, true);
         }
@@ -337,7 +400,11 @@ int is_tar_file(IFile *file) {
 IFile *new_tar_file(IFile *file, bool create) {
     auto ret = new TarFile(file, create);
     if (ret->read_header() != 0) {
-        LOG_ERRNO_RETURN(0, nullptr, "read tar header failed.");
+        int saved = errno;
+        ret->release_file();
+        delete ret;
+        errno = saved ? saved : EIO;
+        LOG_ERROR_RETURN(errno, nullptr, "read tar header failed.");
     }
     return ret;
 }
