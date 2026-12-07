@@ -1,0 +1,58 @@
+src/ublk/ublk_device.h
+  s_634dd0012a9765::t_fc4b665b70eb06 20-21,141-147,191-196
+src/ublk/ublk_device.cpp
+  s_634dd0012a9765::t_74883b955a92ac 153,176-177,247-253,296-299,302,310,317-325,327-346,349-351,353,359,382-394,976-1040,1175-1178
+  s_634dd0012a9765::t_2ea4681c1fe792 347-348
+src/test/image_service_test.cpp
+  s_634dd0012a9765::t_6b9cecec3e0f0b 2013
+  s_634dd0012a9765::t_18062a1344b482 2024,2031
+  s_634dd0012a9765::t_693a9f931eb0c7 2027,2040,2044,2056,2075,2091
+  s_634dd0012a9765::t_4f6e5a6918e223 1981-2012,2014-2023,2025-2026,2028-2030,2032-2039,2041-2043,2045-2055,2057-2074,2076-2090,2092-2103
+docs/live-snapshot.md
+  s_634dd0012a9765::t_0c84654a11e0f3 43-56,95
+.github/workflows/cmake.yml
+  s_634dd0012a9765::t_69c1971d4c2d5d 421-473
+src/ublk/test/ublk_dispatch_test.cpp
+  s_634dd0012a9765::t_c1527641c9df4c 372-400
+src/overlaybd/lsmt/file.cpp
+  s_634dd0012a9765::t_d41a7fac5a5df0 1285-1292,1297,1300-1302,1305,1308-1309,1311,1838-1843,1880-1881
+src/ublk/ublkd_protocol.cpp
+  s_634dd0012a9765::t_8f39e3079d0d72 105-126
+src/ublk/test/snapshot_e2e.py
+  s_634dd0012a9765::t_38b6a29e41f218 1-101,103-278
+  s_634dd0012a9765::t_93e4858e2d6321 102
+src/image_file.cpp
+  s_634dd0012a9765::t_c25d61bc47b8c6 315,323,325-327,330,336,340-354,1167,1204
+src/ublk/ublkd_protocol.h
+  s_634dd0012a9765::t_5f03a6b586d814 40,71-78
+  s_8273a95aac49c1::t_4a71471441a152 79
+docs/live-snapshot_zh.md
+  s_634dd0012a9765::t_21ff05759ccf54 43-56,93
+src/ublk/ublkd_main.cpp
+  s_634dd0012a9765::t_00ef81eea83591 57,142-144,188-189,202-207,332-365
+  s_8273a95aac49c1::t_fdad68316a27fe 366-367
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cffe5a011c39766b5100ab30673ad71fedc6fca9",
+  "prompts": {},
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_8273a95aac49c1": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "de8e05f8-6acc-469d-928f-3d29c1d5da0b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
