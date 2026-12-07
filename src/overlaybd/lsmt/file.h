@@ -180,6 +180,10 @@ extern "C" IFileRW *create_file_rw(const LayerInfo &args, bool ownership = false
 extern "C" IFileRW *open_file_rw(photon::fs::IFile *fdata, photon::fs::IFile *findex,
                                  bool ownership = false);
 
+// Truncate trailing uncommitted seal bytes beyond virtual_size + header on a
+// sparse RW layer during snapshot rollback recovery. No-op for non-sparse layers.
+int recover_sparse_rw_tail(photon::fs::IFile *fdata);
+
 // open a read-only LSMT file, which was created by
 // `close_seal()`ing or `commit()`ing a R/W LSMT file.
 // optionally obtaining the `ownership` of the underlying file,

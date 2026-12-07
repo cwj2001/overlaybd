@@ -1276,31 +1276,45 @@ public:
         size_t index_size;
         {
             photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
-            mapping.reset(m_index0->dump(ALIGNMENT));
             index_size = m_index0->size();
+            if (index_size > MAX_LSMT_RO_INDEX_SIZE)
+                LOG_ERROR_RETURN(EFBIG, -1, "LSMT RO index size ` exceeds maximum `",
+                                 index_size, MAX_LSMT_RO_INDEX_SIZE);
+            mapping.reset(m_index0->dump(ALIGNMENT));
         }
-        uint64_t index_offset = m_files[m_rw_tag]->lseek(0, SEEK_END);
+        off_t end_off = m_files[m_rw_tag]->lseek(0, SEEK_END);
+        if (end_off < 0)
+            LOG_ERRNO_RETURN(0, -1, "failed to seek end of upper layer.");
+        uint64_t index_offset = static_cast<uint64_t>(end_off);
         ssize_t index_bytes = index_size * sizeof(SegmentMapping);
         index_bytes = (index_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-        auto ret = m_files[m_rw_tag]->pwrite(mapping.get(), index_bytes, index_offset);
-        if (ret < index_bytes)
-            LOG_ERRNO_RETURN(0, -1, "failed to write index.");
+        ssize_t ret = 0;
+        if (index_bytes > 0) {
+            errno = 0;
+            ret = m_files[m_rw_tag]->pwrite(mapping.get(), index_bytes, index_offset);
+            if (ret != index_bytes)
+                LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                                 "failed to write index.");
+        }
 
         LayerInfo layer;
         if (load_layer_info(&m_files[m_rw_tag], 1, layer, true) != 0)
             return -1;
+        errno = 0;
         ret = write_header_trailer(m_files[m_rw_tag], false, true, true, index_offset, index_size,
                                    layer, index_offset + index_bytes);
-        if (ret < 0)
-            LOG_ERRNO_RETURN(0, -1, "failed to write trailer.");
+        if (ret != HeaderTrailer::SPACE)
+            LOG_ERROR_RETURN((ret < 0 && errno != 0) ? errno : EIO, -1,
+                             "failed to write trailer.");
         if (reopen_as) {
             auto new_index =
-                create_memory_index(mapping.release(), index_size,
+                create_memory_index(mapping.get(), index_size,
                                     HeaderTrailer::SPACE / ALIGNMENT, index_offset / ALIGNMENT);
             if (new_index == nullptr) {
-                LOG_ERROR("create memory index of reopen file failed.");
-                return close();
+                close();
+                LOG_ERROR_RETURN(EIO, -1, "create memory index of reopen file failed.");
             }
+            mapping.release();
             auto p = new LSMTReadOnlyFile;
             p->m_index = new_index;
             p->m_files = {m_files.back()};//p->m_files = {nullptr, m_files.back()};
@@ -1440,6 +1454,11 @@ public:
                              static_cast<int>(m_filetype),
                              upper ? static_cast<int>(upper->m_filetype) : -1);
         }
+        if (upper->m_index != nullptr && upper->m_index->size() != 0) {
+            LOG_ERROR_RETURN(EINVAL, -1,
+                             "restack requires an empty new upper layer (got ` mappings)",
+                             upper->m_index->size());
+        }
         Lock _(m_rw_mtx);
         if (flush_index_log() != 0)
             LOG_ERRNO_RETURN(0, -1, "flush index log before restack failed");
@@ -1450,8 +1469,15 @@ public:
         // neither the running device nor a reopen of the layer looks at
         if (prepare_restack((LSMTFile *)upper_layer, plan) != 0 ||
             (commit && commit() != 0)) {
+            int saved_errno = errno;
             discard_restack(plan);
+            if (m_filetype == LSMTFileType::SparseRW && m_rw_tag < m_files.size() &&
+                m_files[m_rw_tag] != nullptr) {
+                recover_sparse_rw_tail(m_files[m_rw_tag]);
+            }
+            errno = saved_errno;
             LOG_ERROR("restack new rwlayer aborted.");
+            errno = saved_errno;
             return -1;
         }
         commit_restack((LSMTFile *)upper_layer, plan);
@@ -1827,6 +1853,12 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
                              pht->index_size + 0, MAX_LSMT_INDEX_SIZE);
     }
 
+    if (pht->index_size == 0) {
+        if (pheader_trailer)
+            *pheader_trailer = *pht;
+        return new SegmentMapping[0];
+    }
+
     SegmentMapping *ibuf = nullptr;
     posix_memalign((void **)&ibuf, ALIGNMENT4K, pht->index_size * sizeof(*ibuf));
     ret = file->pread(ibuf, index_bytes, pht->index_offset);
@@ -1863,7 +1895,8 @@ static SegmentMapping *do_load_index(IFile *file, HeaderTrailer *pheader_trailer
         *pheader_trailer = *pht;
 
     auto p = new SegmentMapping[index_size];
-    memcpy(p, ibuf, index_size * sizeof(*p));
+    if (index_size > 0)
+        memcpy(p, ibuf, index_size * sizeof(*p));
     free(ibuf);
     return p;
 }
@@ -1900,6 +1933,38 @@ IFileRO *open_file_ro(IFile *file, bool ownership) {
     return open_file_ro(file, ownership, true);
 }
 
+int recover_sparse_rw_tail(IFile *fdata) {
+    if (!fdata)
+        return 0;
+    struct stat st = {};
+    if (fdata->fstat(&st) < 0)
+        LOG_ERRNO_RETURN(0, -1, "failed to stat sparse layer during recovery.");
+    if (st.st_size < (off_t)HeaderTrailer::SPACE)
+        return 0;
+    ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
+    ssize_t nread = fdata->pread(buf, HeaderTrailer::SPACE, 0);
+    if (nread < (ssize_t)HeaderTrailer::SPACE) {
+        int err = (nread < 0 && errno != 0) ? errno : EIO;
+        LOG_ERROR_RETURN(err, -1, "failed to read header during sparse layer recovery.");
+    }
+    auto pht = (HeaderTrailer *)buf;
+    if (!pht->verify_magic() || !pht->is_header())
+        return 0;
+    auto rw_type = RWType::Append;
+    if (pht->get_rw_type(rw_type) != 0 || rw_type != RWType::Sparse)
+        return 0;
+    if (pht->virtual_size > UINT64_MAX - HeaderTrailer::SPACE)
+        return 0;
+    auto expected = pht->virtual_size + HeaderTrailer::SPACE;
+    if ((uint64_t)st.st_size > expected) {
+        LOG_INFO("truncate uncommitted sparse layer tail from ` to ` bytes",
+                 st.st_size, expected);
+        if (fdata->ftruncate(expected) != 0)
+            LOG_ERRNO_RETURN(0, -1, "failed to truncate sparse layer during recovery.");
+    }
+    return 0;
+}
+
 IFileRW *open_file_rw(IFile *fdata, IFile *findex, bool ownership) {
     ALIGNED_MEM(buf, HeaderTrailer::SPACE, ALIGNMENT4K);
     auto pht = verify_ht(fdata, buf);
@@ -1931,14 +1996,15 @@ IFileRW *open_file_rw(IFile *fdata, IFile *findex, bool ownership) {
         pht = &ht;
     } else {
         LOG_DEBUG("create index from sparse file.");
-        // the size of a sparse layer is fixed by its vsize, anything beyond it is
-        // left by a seal that was never committed
+        // A sparse layer's unsealed size is fixed by vsize + header. Trailing
+        // bytes (e.g. a committed in-place seal trailer) must not be truncated
+        // on a normal RW open; only snapshot rollback recovery truncates them.
         auto expected = pht->virtual_size + HeaderTrailer::SPACE;
         if ((uint64_t)stat.st_size > expected) {
-            LOG_INFO("truncate sparse layer from ` to ` bytes", stat.st_size, expected);
-            if (fdata->ftruncate(expected) != 0)
-                LOG_ERRNO_RETURN(0, nullptr, "failed to truncate the sparse layer file.");
-            stat.st_size = expected;
+            LOG_ERROR_RETURN(EROFS, nullptr,
+                             "sparse layer size ` exceeds expected unsealed size `; "
+                             "refusing to open sealed or dirty sparse layer RW.",
+                             stat.st_size, expected);
         }
         vector<SegmentMapping> mappings;
         if (LSMTSparseFile::create_mappings(fdata, mappings) == -1) {

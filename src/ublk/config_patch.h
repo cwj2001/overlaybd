@@ -16,6 +16,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 // Rewrite every cache directory in a service config JSON to live under
 // cache_dir (registry cache -> <cache_dir>/registry_cache, gzip cache ->
@@ -32,6 +33,14 @@ int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache
 // follows the image, so remounting the same image hits a warm cache while
 // different images can never share a directory.
 std::string ublk_image_cache_key(const std::string &canonical_path);
+
+// Extract non-empty writable upper file paths (data, index, target, gzipIndex)
+// from an image config JSON. Returns an empty vector for read-only or invalid JSON.
+std::vector<std::string> ublk_config_upper_paths(const std::string &image_json);
+
+// Extract local lower backing file candidates (file, dir/{commit,sealed},
+// targetFile, gzipIndex) from an image config JSON.
+std::vector<std::string> ublk_config_lower_paths(const std::string &image_json);
 
 // Whether an image config (config.v1.json content) has a writable upper
 // layer. Writable images must be mounted exclusively: concurrent mounts

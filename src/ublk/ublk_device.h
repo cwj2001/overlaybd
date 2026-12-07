@@ -15,10 +15,15 @@
 */
 #pragma once
 
+#include <sys/file.h>
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 // pidfiles (<dev_id>.pid, created by libublksrv) live here; `del` and `list`
 // discover overlaybd-ublk daemons through this directory only.
@@ -68,6 +73,87 @@ int run_ublk_device(const UblkDeviceOpts &opts, int ready_fd);
 int ublk_daemon_setup_cache(const std::string &cache_base,
                             const std::string &service_config_path,
                             std::string &patched_config, int &lock_fd);
+
+// RAII holder for exclusive RW upper locks and shared RO lower locks of a
+// mounted ublk image:
+//   - config_lock_fd: <base>/<key(realpath(config))>/inst0/.lock (CLI compat)
+//   - upper_path_fds: path locks covering canonical upper data/index/target
+//   - upper_inode_fds: confirmed LOCK_EX inode flocks covering upper files
+//   - lower_inode_fds: confirmed LOCK_SH inode flocks covering active lowers
+//   - lower_guards: pre-commit LOCK_SH <base>/lower_guards/<dev>_<ino> barriers
+//     that block same-cache-dir RW mounts by inode even if post-commit flock
+//     downgrade fails
+//   - retained_fds: fds held until teardown when lock downgrade did not
+//     confirm LOCK_SH (excluded from confirmed-lock checks)
+struct UblkRwLock {
+    struct LowerGuard {
+        dev_t dev = 0;
+        ino_t ino = 0;
+        int fd = -1;
+    };
+
+    int config_lock_fd = -1;
+    std::vector<int> upper_path_fds;
+    std::vector<int> upper_inode_fds;
+    std::vector<int> lower_inode_fds;
+    std::vector<LowerGuard> lower_guards;
+    std::vector<int> retained_fds;
+    std::vector<std::string> locked_upper_keys;
+
+    UblkRwLock() = default;
+    UblkRwLock(const UblkRwLock &) = delete;
+    UblkRwLock &operator=(const UblkRwLock &) = delete;
+    UblkRwLock(UblkRwLock &&other) noexcept;
+    UblkRwLock &operator=(UblkRwLock &&other) noexcept;
+    ~UblkRwLock();
+
+    void reset();
+    // After snapshot commit: transfer matching pre-commit inode lower guards
+    // from next, downgrade sealed upper inode fds from LOCK_EX to LOCK_SH
+    // (placing confirmed LOCK_SH fds into lower_inode_fds and unconfirmed fds
+    // into retained_fds), and swap in next's upper locks.
+    void handoff_after_snapshot(UblkRwLock &next, const std::string &new_cfg_json,
+                                int (*flock_fn)(int, int) = ::flock);
+};
+
+// Acquire locks for an image config whose JSON bytes were already read:
+//   - Writable configs: per-config lock (if lock_config) + upper path/inode LOCK_EX
+//     + active lower LOCK_SH.
+//   - Read-only configs: active lower LOCK_SH only.
+// Returns 0 on success, -3 on invalid non-regular file (errno = EINVAL),
+// -2 on lock contention (EWOULDBLOCK/EAGAIN), or -1 on error.
+int ublk_acquire_rw_lock(const std::string &image_config_path,
+                         const std::string &image_json,
+                         const std::string &cache_dir, UblkRwLock &lock,
+                         bool lock_config = true);
+
+// Acquire locks for any new upper paths introduced by preloaded snapshot JSON
+// that are not already held in current_lock. Returns 0 on success (or when the
+// JSON has no upper so create_snapshot reports 400), -3 on invalid upper path
+// (non-regular file or aliasing an active/request lower, errno = EINVAL),
+// -2 on lock contention, or -1 on other lock errors.
+int ublk_acquire_snapshot_upper_locks(const std::string &new_cfg_json,
+                                      const std::string &cache_dir,
+                                      const UblkRwLock &current_lock,
+                                      UblkRwLock &next_lock);
+
+// Acquire LOCK_EX inode flocks on upper files declared in image_json that are
+// not already locked in lock (e.g. just created via createIfMissing), and
+// verify no active snapshot lower guard blocks those inodes in cache_dir.
+// When require_all is true, every declared upper file must exist as a regular
+// file and be locked exclusively. Returns 0 on success, -3 on invalid
+// non-regular file (errno = EINVAL), -2 on contention, or -1 on error.
+int ublk_lock_existing_upper_inodes(const std::string &image_json,
+                                    const std::string &cache_dir,
+                                    UblkRwLock &lock, bool require_all = true);
+
+// Prepare pre-commit LOCK_SH inode barriers in next_lock.lower_guards for
+// current_lock's upper inodes before snapshot commit. Must be called while
+// current_lock still holds LOCK_EX on those inodes. Returns 0 on success,
+// -2 on contention, or -1 on error (errno preserved).
+int ublk_prepare_snapshot_lower_guards(const UblkRwLock &current_lock,
+                                       const std::string &cache_dir,
+                                       UblkRwLock &next_lock);
 
 // Kernel-view device access for del/list:
 // STOP/DEL are per-dev_id control commands that any root process may send
@@ -136,6 +222,18 @@ public:
     // -3 = invalid request (read-only device / shrink). err says why.
     int resize(uint64_t new_size_bytes, bool resize_fs, std::string &err);
 
+    // Online live snapshot: pauses new CQE reaping and drains in-flight I/O to
+    // zero on the queue thread before calling ImageFile::create_snapshot().
+    // Uses preloaded new_config_bytes so lock acquisition and commit observe the
+    // exact same config; optional before_commit runs after upper creation and
+    // before journaling/restack. Writable images only.
+    // Returns 0 = ok; -1 = internal/storage error or timeout;
+    // -3 = invalid request / read-only device; -4 = conflict (EEXIST/EBUSY).
+    int snapshot(const std::string &new_config_path,
+                 const std::string &new_config_bytes,
+                 const std::function<int()> &before_commit,
+                 std::string &err);
+
     // Hot-swap the backing image (warm pool). The queue thread is the
     // only reader of the dispatch target and runs on a single photon vcpu,
     // so the swap is performed by the queue thread itself at a moment when
@@ -157,6 +255,9 @@ public:
     int dev_id() const {
         return dev_id_;
     }
+    UblkRwLock &rw_lock() {
+        return rw_lock_;
+    }
     bool writable() const;
     uint64_t image_size() const; // needed by the init_tgt callback
 
@@ -164,7 +265,6 @@ private:
     int init_service(const UblkDeviceOpts &opts); // CLI path only
     void cleanup_failed_start(bool dev_added);    // no half-created device stays
     int setup_cache_root(const UblkDeviceOpts &opts, std::string &cache_root);
-    int acquire_rw_image_lock(const UblkDeviceOpts &opts); // daemon path only
     int claim_instance(const std::string &image_root, const std::string &inst,
                        std::string &cache_root);
     int set_dev_parameters();
@@ -179,6 +279,12 @@ private:
     // of swap_image, published to the queue thread through swap_pending_
     struct SwapRequest;
     std::atomic<SwapRequest *> swap_pending_{nullptr};
+    // Live snapshot handshake with the queue thread; shared_ptr ensures safe
+    // lifetime across caller timeouts and queue teardown.
+    struct SnapshotRequest;
+    std::mutex snapshot_mtx_;
+    std::shared_ptr<SnapshotRequest> snapshot_pending_;
+    bool snapshot_closed_ = false;
     // Wakes the queue loop when a swap is posted: the loop otherwise sleeps up
     // to a second on the ring fd, which would make a hot swap slower than
     // creating a device from scratch. Cross-thread signalling goes through the
@@ -191,7 +297,8 @@ private:
     std::atomic<bool> queue_exited_{false};
     bool stop_requested_ = false; // stop() was called (signal/daemon del)
     unsigned ring_flags_ = 0; // queue io_uring flags, probed in start()
-    int cache_lock_fd_ = -1; // held for the device's lifetime
+    int cache_lock_fd_ = -1; // CLI path: held for the device's lifetime
+    UblkRwLock rw_lock_;     // writable upper exclusion locks
     // human-readable reason of a failed bring-up; relayed to the add
     // command's console through the ready pipe (daemonized childs lose
     // stderr, and alog is not yet redirected during early setup)
@@ -199,6 +306,7 @@ private:
     // CLI path: patched service config path, kept alive until teardown
     // (create_image_file re-parses it for the global download defaults)
     std::string patched_config_path_;
+    std::string cli_image_json_; // CLI path: single preloaded image config JSON
     int dev_id_ = -1;
     bool owns_service_ = true;
     bool torn_down_ = false;

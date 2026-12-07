@@ -195,15 +195,94 @@ static bool is_undo_record(const std::string &path) {
 
 // a dangling symlink occupying the name counts as present, so that it is never
 // mistaken for an absent record and deleted
-static bool path_exists(const std::string &path) {
+int overlaybd_read_config_file(const std::string &path, std::string &content) {
+    return read_file_content(path, content);
+}
+
+// Returns 1 if path exists (including dangling symlinks), 0 if absent
+// (ENOENT/ENOTDIR), or -1 on metadata error (errno preserved).
+static int probe_path_exists(const std::string &path) {
     struct stat st;
-    return ::lstat(path.c_str(), &st) == 0;
+    if (::lstat(path.c_str(), &st) == 0)
+        return 1;
+    if (errno == ENOENT || errno == ENOTDIR)
+        return 0;
+    return -1;
 }
 
 static bool same_file(const std::string &a, const std::string &b) {
     struct stat sa, sb;
     return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 &&
            sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static bool is_dangling_symlink(const std::string &path) {
+    struct stat lst, st;
+    return ::lstat(path.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode) &&
+           ::stat(path.c_str(), &st) != 0;
+}
+
+std::string overlaybd_canonicalize_path(const std::string &path) {
+    if (path.empty())
+        return "";
+    std::string abs = absolute_path(path);
+    char resolved[PATH_MAX];
+    if (::realpath(abs.c_str(), resolved) != nullptr)
+        return resolved;
+    std::vector<std::string> tail;
+    std::string cur = abs;
+    while (!cur.empty() && cur != "/") {
+        auto slash = cur.rfind('/');
+        std::string name = (slash == std::string::npos) ? cur : cur.substr(slash + 1);
+        std::string parent =
+            (slash == std::string::npos || slash == 0) ? "/" : cur.substr(0, slash);
+        if (!name.empty() && name != ".")
+            tail.push_back(name);
+        if (::realpath(parent.c_str(), resolved) != nullptr) {
+            std::vector<std::string> parts;
+            std::string base(resolved);
+            size_t pos = 0;
+            while (pos < base.size()) {
+                while (pos < base.size() && base[pos] == '/')
+                    ++pos;
+                size_t next = base.find('/', pos);
+                if (pos < base.size()) {
+                    parts.push_back(
+                        base.substr(pos, next == std::string::npos ? next : next - pos));
+                }
+                if (next == std::string::npos)
+                    break;
+                pos = next + 1;
+            }
+            for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+                if (*it == "..") {
+                    if (!parts.empty())
+                        parts.pop_back();
+                } else {
+                    parts.push_back(*it);
+                }
+            }
+            std::string out = "/";
+            for (size_t i = 0; i < parts.size(); ++i) {
+                if (i > 0)
+                    out.push_back('/');
+                out += parts[i];
+            }
+            return out;
+        }
+        if (parent == cur)
+            break;
+        cur = parent;
+    }
+    return abs;
+}
+
+static bool same_path_or_file(const std::string &a, const std::string &b) {
+    if (a.empty() || b.empty())
+        return false;
+    if (same_file(a, b))
+        return true;
+    return overlaybd_canonicalize_path(a) == overlaybd_canonicalize_path(b);
 }
 
 #ifndef RENAME_NOREPLACE
@@ -234,8 +313,10 @@ static int move_layer(const std::string &from, const std::string &to) {
 static int move_layer_back(const std::string &data_path, const std::string &move_to) {
     if (::access(data_path.c_str(), F_OK) == 0)
         return 0;
+    if (errno != ENOENT && errno != ENOTDIR)
+        LOG_ERRNO_RETURN(0, -1, "access(`) failed", data_path);
     if (::access(move_to.c_str(), F_OK) != 0)
-        LOG_ERROR_RETURN(ENOENT, -1, "` is gone", data_path);
+        LOG_ERRNO_RETURN(0, -1, "access(`) failed", move_to);
     return move_layer(move_to, data_path);
 }
 
@@ -302,6 +383,27 @@ static int snapshot_move_target(ImageConfigNS::ImageConfig &committed,
     return 0;
 }
 
+static std::vector<std::string> local_layer_data_candidates(ImageConfigNS::LayerConfig &layer) {
+    std::vector<std::string> out;
+    if (!layer.file().empty())
+        out.push_back(layer.file());
+    if (!layer.dir().empty()) {
+        out.push_back(layer.dir() + "/" + COMMIT_FILE_NAME);
+        out.push_back(layer.dir() + "/" + LEGACY_COMMIT_FILE_NAME);
+        out.push_back(layer.dir() + "/" + SEALED_FILE_NAME);
+    }
+    return out;
+}
+
+static std::vector<std::string> local_layer_backing_files(ImageConfigNS::LayerConfig &layer) {
+    auto out = local_layer_data_candidates(layer);
+    if (!layer.targetFile().empty())
+        out.push_back(layer.targetFile());
+    if (!layer.gzipIndex().empty())
+        out.push_back(layer.gzipIndex());
+    return out;
+}
+
 static int validate_snapshot_config(ImageConfigNS::ImageConfig &committed,
                                     ImageConfigNS::ImageConfig &request, std::string &move_to) {
     if (committed.accelerationLayer() || request.accelerationLayer())
@@ -310,9 +412,19 @@ static int validate_snapshot_config(ImageConfigNS::ImageConfig &committed,
     auto request_upper = request.upper();
     if (committed_upper.target() != "" || request_upper.target() != "")
         LOG_ERROR_RETURN(ENOTSUP, -1, "snapshot is not supported with a warpfile upper layer");
-    if (request_upper.index() == committed_upper.index() ||
-        request_upper.data() == committed_upper.data())
-        LOG_ERROR_RETURN(0, -1,
+    if (request_upper.data().empty() || request_upper.index().empty())
+        LOG_ERROR_RETURN(EINVAL, -1,
+                         "The new upper layer must specify both data(`) and index(`).",
+                         request_upper.data(), request_upper.index());
+    if (is_dangling_symlink(request_upper.data()) || is_dangling_symlink(request_upper.index()))
+        LOG_ERROR_RETURN(EINVAL, -1,
+                         "The new upper layer(`, `) must not be a dangling symlink.",
+                         request_upper.data(), request_upper.index());
+    if (same_path_or_file(request_upper.index(), committed_upper.index()) ||
+        same_path_or_file(request_upper.index(), committed_upper.data()) ||
+        same_path_or_file(request_upper.data(), committed_upper.data()) ||
+        same_path_or_file(request_upper.data(), committed_upper.index()))
+        LOG_ERROR_RETURN(EINVAL, -1,
                          "The new upper layer(`, `) should be different from the old upper layer(`, `).",
                          request_upper.data(), request_upper.index(), committed_upper.data(),
                          committed_upper.index());
@@ -320,20 +432,36 @@ static int validate_snapshot_config(ImageConfigNS::ImageConfig &committed,
     auto committed_lowers = committed.lowers();
     auto request_lowers = request.lowers();
     if (request_lowers.size() != committed_lowers.size() + 1)
-        LOG_ERROR_RETURN(0, -1, "new lowers count is `, expect ` (the old lowers plus the old upper).",
+        LOG_ERROR_RETURN(EINVAL, -1, "new lowers count is `, expect ` (the old lowers plus the old upper).",
                          request_lowers.size(), committed_lowers.size() + 1);
+    if (request_lowers.size() > static_cast<size_t>(LSMT::MAX_STACK_LAYERS))
+        LOG_ERROR_RETURN(EINVAL, -1, "new lowers count ` exceeds maximum `.",
+                         request_lowers.size(), LSMT::MAX_STACK_LAYERS);
     for (size_t i = 0; i < committed_lowers.size(); i++) {
         if (!layer_config_equal(committed_lowers[i], request_lowers[i]))
-            LOG_ERROR_RETURN(0, -1, "the `-th lower of the new config differs from the current one.",
+            LOG_ERROR_RETURN(EINVAL, -1, "the `-th lower of the new config differs from the current one.",
                              i);
     }
     auto &appended = request_lowers.back();
-    if (appended.gzipIndex() != "" || appended.targetFile() != "" || appended.dir() != "" ||
-        appended.digest() != "" || appended.targetDigest() != "" || appended.size() != 0)
-        LOG_ERROR_RETURN(0, -1,
+    if (appended.file().empty() || appended.gzipIndex() != "" || appended.targetFile() != "" ||
+        appended.dir() != "" || appended.digest() != "" || appended.targetDigest() != "" ||
+        appended.size() != 0)
+        LOG_ERROR_RETURN(EINVAL, -1,
                          "the last lower(`) should only reference the old upper data(`), got dir(`) digest(`) size(`).",
                          appended.file(), committed_upper.data(), appended.dir(),
                          appended.digest(), appended.size());
+    if (same_path_or_file(request_upper.data(), request_upper.index()))
+        LOG_ERROR_RETURN(EINVAL, -1, "new upper data and index must be different (`).",
+                         request_upper.data());
+    for (size_t i = 0; i < request_lowers.size(); i++) {
+        for (const auto &backing : local_layer_backing_files(request_lowers[i])) {
+            if (same_path_or_file(request_upper.data(), backing) ||
+                same_path_or_file(request_upper.index(), backing))
+                LOG_ERROR_RETURN(EINVAL, -1,
+                                 "new upper layer(`, `) conflicts with lower `-th file(`).",
+                                 request_upper.data(), request_upper.index(), i, backing);
+        }
+    }
     return snapshot_move_target(committed, appended, move_to);
 }
 
@@ -561,25 +689,31 @@ void *do_parallel_open_files(ImageFile *imgfile, ParallelOpenTask &tm) {
 }
 
 IFile *ImageFile::open_localfile(ImageConfigNS::LayerConfig &layer, std::string &opened) {
-    const std::string candidates[] = {
-        layer.file(),
-        layer.dir() + "/" + COMMIT_FILE_NAME,
-        layer.dir() + "/" + LEGACY_COMMIT_FILE_NAME,
-        layer.dir() + "/" + SEALED_FILE_NAME
-    };
-
-    for (const auto &path : candidates) {
+    errno = 0;
+    for (const auto &path : local_layer_data_candidates(layer)) {
         if (::access(path.c_str(), F_OK) == 0) {
             opened = path;
-            return __open_ro_file(opened);
+            errno = 0;
+            IFile *f = __open_ro_file(opened);
+            if (!f && errno == 0)
+                errno = EIO;
+            return f;
+        }
+        if (errno != ENOENT && errno != ENOTDIR) {
+            int saved = errno;
+            set_failed("failed to access local file " + path);
+            LOG_ERROR_RETURN(saved, nullptr, "access(`) failed: `", path, strerror(saved));
         }
     }
+    errno = 0;
     return nullptr;
 }
 int ImageFile::open_lower_layer(IFile *&file, ImageConfigNS::LayerConfig &layer, int index) {
     std::string opened;
     file = open_localfile(layer, opened); // try to open localfile if downloaded
     if (file == nullptr) {
+        if (errno != 0)
+            return -1;
         opened = layer.digest();
         file = __open_ro_remote(layer.dir(), layer.digest(), layer.size(), index);
     }
@@ -758,8 +892,22 @@ static int ensure_upper_created(ImageConfigNS::UpperConfig &upper,
         errno = EINVAL;
         return -1;
     }
-    bool data_exists = path_exists(upper.data());
-    bool idx_exists = path_exists(upper.index());
+    int data_exists = probe_path_exists(upper.data());
+    if (data_exists < 0) {
+        int saved = errno;
+        LOG_ERROR("lstat(`) failed: `", upper.data(), strerror(saved));
+        err_msg = "failed to stat upper.data";
+        errno = saved;
+        return -1;
+    }
+    int idx_exists = probe_path_exists(upper.index());
+    if (idx_exists < 0) {
+        int saved = errno;
+        LOG_ERROR("lstat(`) failed: `", upper.index(), strerror(saved));
+        err_msg = "failed to stat upper.index";
+        errno = saved;
+        return -1;
+    }
     if (data_exists && idx_exists)
         return 0;
     if (data_exists != idx_exists) {
@@ -1086,12 +1234,26 @@ void ImageFile::set_failed(const Ts &...xs) {
     }
 }
 
+static int trim_sparse_upper_tail(const std::string &data_path) {
+    if (data_path.empty())
+        return 0;
+    std::unique_ptr<IFile> fdata(open_localfile_adaptor(data_path.c_str(), O_RDWR, 0644));
+    if (!fdata || LSMT::recover_sparse_rw_tail(fdata.get()) != 0)
+        return -1;
+    return 0;
+}
+
 int ImageFile::recover_pending_snapshot() {
     auto pending_path = config_path + SNAPSHOT_SUFFIX;
     auto undo_path = config_path + SNAPSHOT_UNDO_SUFFIX;
-    auto data_path = absolute_path(conf.upper().data());
-    bool pending = path_exists(pending_path);
-    bool undo = path_exists(undo_path);
+    auto data_path =
+        conf.upper().data().empty() ? std::string() : absolute_path(conf.upper().data());
+    int pending = probe_path_exists(pending_path);
+    if (pending < 0)
+        LOG_ERRNO_RETURN(0, -1, "lstat(`) failed, refusing to start.", pending_path);
+    int undo = probe_path_exists(undo_path);
+    if (undo < 0)
+        LOG_ERRNO_RETURN(0, -1, "lstat(`) failed, refusing to start.", undo_path);
 
     if (!pending) {
         // the snapshot is either committed or never started, so only a stale record
@@ -1120,6 +1282,9 @@ int ImageFile::recover_pending_snapshot() {
             LOG_ERROR_RETURN(0, -1, "move ` back to ` failed, refusing to start.", move_to,
                              recorded);
     }
+    if (trim_sparse_upper_tail(data_path) != 0)
+        LOG_ERROR_RETURN(0, -1, "failed to recover sparse upper `, refusing to start.",
+                         data_path);
     if (drop_snapshot_journals(config_path) != 0)
         LOG_ERROR_RETURN(0, -1, "failed to remove the snapshot records, refusing to start.");
     LOG_INFO("the uncommitted snapshot of ` is discarded.", config_path);
@@ -1142,19 +1307,31 @@ void ImageFile::swap_snapshot_layers(LSMT::IFileRW *upper_file) {
 }
 
 int ImageFile::create_snapshot(const char *new_config_path) {
+    return create_snapshot(new_config_path, nullptr, nullptr);
+}
+
+int ImageFile::create_snapshot(const char *new_config_path,
+                               const std::string *preloaded_bytes,
+                               const std::function<int()> &before_commit) {
     // load new config file to get the snapshot layer path
     // open new upper layer
     // restack() current RW layer as snapshot layer
     if(!m_lower_file || !m_upper_file)
-        LOG_ERROR_RETURN(0, -1, "Lower or upper layer is NULL.");
+        LOG_ERROR_RETURN(EINVAL, -1, "Lower or upper layer is NULL.");
+    if (!new_config_path)
+        LOG_ERROR_RETURN(EINVAL, -1, "new_config_path is NULL.");
 
     typedef photon::scoped_lock Lock;
     Lock lock(m_snapshot_mtx);
 
     auto pending_path = config_path + SNAPSHOT_SUFFIX;
     auto undo_path = config_path + SNAPSHOT_UNDO_SUFFIX;
-    bool pending = path_exists(pending_path);
-    bool undo = path_exists(undo_path);
+    int pending = probe_path_exists(pending_path);
+    if (pending < 0)
+        LOG_ERRNO_RETURN(0, -1, "lstat(`) failed.", pending_path);
+    int undo = probe_path_exists(undo_path);
+    if (undo < 0)
+        LOG_ERRNO_RETURN(0, -1, "lstat(`) failed.", undo_path);
     // only both records together mean that a move may still be in flight
     if (pending && undo)
         LOG_ERROR_RETURN(EBUSY, -1,
@@ -1172,18 +1349,29 @@ int ImageFile::create_snapshot(const char *new_config_path) {
         if (!ours)
             LOG_ERROR_RETURN(EBUSY, -1, "` is not a snapshot record, move it away.",
                              pending ? pending_path : undo_path);
+        if (pending && !conf.upper().data().empty() &&
+            trim_sparse_upper_tail(absolute_path(conf.upper().data())) != 0)
+            LOG_ERROR_RETURN(EBUSY, -1,
+                             "uncommitted sparse tail on ` could not be trimmed, keep `.",
+                             conf.upper().data(), pending_path);
         if (drop_snapshot_journals(config_path) != 0)
             LOG_ERROR_RETURN(0, -1, "failed to remove the stale snapshot records of `",
                              config_path);
     }
 
-    std::string new_cfg_bytes;
+    std::string loaded_bytes;
+    if (preloaded_bytes == nullptr) {
+        LOG_INFO("Load new config `.", new_config_path);
+        if (read_file_content(new_config_path, loaded_bytes) != 0)
+            return -1;
+    } else {
+        LOG_INFO("Use preloaded config `.", new_config_path);
+    }
+    const std::string &new_cfg_bytes =
+        preloaded_bytes != nullptr ? *preloaded_bytes : loaded_bytes;
     ImageConfigNS::ImageConfig new_cfg;
-    LOG_INFO("Load new config `.", new_config_path);
-    if (read_file_content(new_config_path, new_cfg_bytes) != 0)
-        return -1;
     if (!new_cfg.ParseJSONStream(new_cfg_bytes)) {
-        LOG_ERROR_RETURN(0, -1, "Error parse new config json: `.", new_config_path);
+        LOG_ERROR_RETURN(EINVAL, -1, "Error parse new config json: `.", new_config_path);
     }
     if (!new_cfg.is_valid())
         LOG_ERROR_RETURN(EINVAL, -1, "` is not a snapshot request.", new_config_path);
@@ -1214,13 +1402,15 @@ int ImageFile::create_snapshot(const char *new_config_path) {
     auto upper_file = upper_guard.get();
     if (!upper_file)
         LOG_ERROR_RETURN(0, -1, "Open upper layer failed.");
-    if (static_cast<LSMT::RWType>(cur_rw) == LSMT::RWType::Sparse) {
-        struct stat upper_st = {};
-        if (upper_file->fstat(&upper_st) != 0 || upper_st.st_size != cur_st.st_size)
-            LOG_ERROR_RETURN(EINVAL, -1,
-                             "snapshot sparse upper size ` does not match running image size `.",
-                             upper_st.st_size, cur_st.st_size);
-    }
+    struct stat upper_st = {};
+    if (upper_file->fstat(&upper_st) != 0)
+        LOG_ERRNO_RETURN(0, -1, "fstat snapshot upper failed.");
+    if (upper_st.st_size != cur_st.st_size)
+        LOG_ERROR_RETURN(EINVAL, -1,
+                         "snapshot upper size ` does not match running image size `.",
+                         upper_st.st_size, cur_st.st_size);
+    if (before_commit && before_commit() != 0)
+        return -1;
 
     if (((LSMT::IFileRO *)m_lower_file)->reserve_files(1) != 0)
         LOG_ERROR_RETURN(0, -1, "failed to reserve a slot for the sealed layer.");
@@ -1257,6 +1447,13 @@ int ImageFile::create_snapshot(const char *new_config_path) {
         if (!move_to.empty() && move_layer_back(data_path, move_to) != 0)
             LOG_ERROR_RETURN(0, -1, "move ` back to ` failed, keep the records.", move_to,
                              data_path);
+        if (static_cast<LSMT::RWType>(cur_rw) == LSMT::RWType::Sparse &&
+            trim_sparse_upper_tail(data_path) != 0) {
+            errno = saved_errno;
+            LOG_ERROR_RETURN(0, -1,
+                             "failed to trim uncommitted sparse tail of `, keep the records.",
+                             data_path);
+        }
         if (drop_snapshot_journals(config_path) != 0)
             LOG_WARN("failed to remove the snapshot records of `", config_path);
         errno = saved_errno;

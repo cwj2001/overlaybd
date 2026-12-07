@@ -19,10 +19,14 @@
 
 #include <gtest/gtest.h>
 #include <linux/falloc.h>
+#include <sys/stat.h>
 #include <ublk_cmd.h>
+#include <unistd.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -249,7 +253,8 @@ TEST(config_patch, rewrites_all_cache_dirs) {
     std::string base = R"({
         "logConfig": { "logLevel": 1 },
         "cacheConfig": { "cacheType": "file", "cacheDir": "/opt/overlaybd/registry_cache" },
-        "gzipCacheConfig": { "enable": true, "cacheDir": "/opt/overlaybd/gzip_cache" }
+        "gzipCacheConfig": { "enable": true, "cacheDir": "/opt/overlaybd/gzip_cache" },
+        "serviceConfig": { "enable": true, "address": "http://127.0.0.1:9862" }
     })";
     std::string out;
     ASSERT_EQ(ublk_patch_cache_dirs(base, "/var/cache/obd-dev0", out), 0);
@@ -257,6 +262,9 @@ TEST(config_patch, rewrites_all_cache_dirs) {
     EXPECT_NE(out.find("/var/cache/obd-dev0/gzip_cache"), std::string::npos);
     EXPECT_EQ(out.find("/opt/overlaybd/registry_cache"), std::string::npos);
     EXPECT_EQ(out.find("/opt/overlaybd/gzip_cache"), std::string::npos);
+    // legacy TCMU /snapshot HTTP server must be disabled for ublk daemons
+    EXPECT_NE(out.find("\"serviceConfig\":{\"address\":\"http://127.0.0.1:9862\",\"enable\":false}"),
+              std::string::npos);
     // unrelated fields survive the rewrite
     EXPECT_NE(out.find("\"cacheType\":\"file\""), std::string::npos);
     EXPECT_NE(out.find("\"logLevel\":1"), std::string::npos);
@@ -299,6 +307,53 @@ TEST(config_patch, detects_writable_upper) {
     EXPECT_FALSE(ublk_config_has_upper(R"({"upper":{}})"));
     EXPECT_FALSE(ublk_config_has_upper(R"({"upper":{"index":""}})"));
     EXPECT_FALSE(ublk_config_has_upper("not json"));
+
+    auto paths = ublk_config_upper_paths(
+        R"({"upper":{"data":"/x/data","index":"/x/idx","target":"/x/tgt","gzipIndex":"/x/gz"}})");
+    ASSERT_EQ(paths.size(), 4u);
+    EXPECT_EQ(paths[0], "/x/data");
+    EXPECT_EQ(paths[1], "/x/idx");
+    EXPECT_EQ(paths[2], "/x/tgt");
+    EXPECT_EQ(paths[3], "/x/gz");
+    EXPECT_TRUE(ublk_config_upper_paths(R"({"lowers":[{"file":"/x/l0"}]})").empty());
+
+    // ublk_config_lower_paths follows ImageFile::open_localfile() candidate
+    // priority: only the first existing local data file is selected per lower,
+    // while targetFile and gzipIndex are always included.
+    char dir_tmpl[] = "/tmp/obd_lower_prio_XXXXXX";
+    char *tmp = mkdtemp(dir_tmpl);
+    ASSERT_NE(tmp, nullptr);
+    struct RmGuard {
+        std::string p;
+        ~RmGuard() {
+            if (!p.empty()) {
+                std::string cmd = "rm -rf " + p;
+                (void)std::system(cmd.c_str());
+            }
+        }
+    } guard{tmp};
+    std::string root(tmp);
+    std::string file_a = root + "/a.lsmt";
+    std::string dir_a = root + "/dir_a";
+    std::string dir_b = root + "/dir_b";
+    ASSERT_EQ(mkdir(dir_a.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir((dir_a + "/.commit").c_str(), 0755), 0); // unused non-regular dir
+    ASSERT_EQ(mkdir(dir_b.c_str(), 0755), 0);
+    ASSERT_EQ(mkdir((dir_b + "/.commit").c_str(), 0755), 0); // lower-priority dir
+    {
+        std::ofstream(file_a) << "a";
+        std::ofstream(dir_b + "/overlaybd.commit") << "b";
+    }
+    std::string cfg = std::string(R"({"lowers":[{"file":")") + file_a +
+                      R"(","dir":")" + dir_a +
+                      R"(","targetFile":"/x/t0","gzipIndex":"/x/g0"},{"dir":")" + dir_b +
+                      R"("}]})";
+    auto lowers = ublk_config_lower_paths(cfg);
+    ASSERT_EQ(lowers.size(), 4u);
+    EXPECT_EQ(lowers[0], file_a);
+    EXPECT_EQ(lowers[1], "/x/t0");
+    EXPECT_EQ(lowers[2], "/x/g0");
+    EXPECT_EQ(lowers[3], dir_b + "/overlaybd.commit");
 }
 
 // ---------------------------------------------------------------------------
@@ -367,6 +422,35 @@ TEST(ublkd_protocol, parse_resize) {
     EXPECT_EQ(ublkd_parse_resize(R"({"dev_id":0,"size_gb":1,"resize_fs":"y"})", req,
                                  err),
               -1);
+}
+
+TEST(ublkd_protocol, parse_snapshot) {
+    UblkdSnapshotRequest req;
+    std::string err;
+    ASSERT_EQ(ublkd_parse_snapshot(
+                  R"({"dev_id":4,"config":"/tmp/new_cfg.json","future":1})", req, err),
+              0);
+    EXPECT_EQ(req.dev_id, 4);
+    EXPECT_EQ(req.config, "/tmp/new_cfg.json");
+
+    // malformed: missing/negative/bad dev_id, missing/empty/bad config, not json
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"config":"/tmp/c.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":-1,"config":"/tmp/c.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":"0","config":"/tmp/c.json"})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":0})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":0,"config":""})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot(R"({"dev_id":0,"config":123})", req, err), -1);
+    EXPECT_EQ(ublkd_parse_snapshot("not json", req, err), -1);
+    EXPECT_FALSE(err.empty());
+
+    std::vector<UblkdDeviceInfo> devs(1);
+    devs[0].dev_id = 4;
+    devs[0].dev_path = "/dev/ublkb4";
+    devs[0].config = "/tmp/c.json";
+    devs[0].writable = true;
+    devs[0].state = "snapshotting";
+    devs[0].mode = "exclusive";
+    EXPECT_NE(ublkd_msg_list(devs).find(R"("state":"snapshotting")"), std::string::npos);
 }
 
 TEST(ublkd_protocol, parse_acquire) {
