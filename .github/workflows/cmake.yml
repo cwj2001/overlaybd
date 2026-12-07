@@ -402,12 +402,16 @@ jobs:
           "$W/ublkd.sock" 8 $cfgs || rc=$?
         # sudo runs the daemon as its child, so address the daemon by its unique
         # socket path and wait for the device nodes to disappear.
-        sudo pkill -TERM -f "overlaybd-ublkd --socket-path $W/ublkd.sock" || true
+        sudo curl -fsS --unix-socket "$W/ublkd.sock" -X POST http://localhost/v1/shutdown >/dev/null 2>&1 || \
+          sudo pkill -TERM -x overlaybd-ublkd || true
         for _ in $(seq 1 100); do
-          ls /dev/ublkb* >/dev/null 2>&1 || break
+          if ! pgrep -x overlaybd-ublkd >/dev/null 2>&1 && [ -z "$(find /dev -maxdepth 1 -name 'ublkb*' 2>/dev/null)" ]; then
+            break
+          fi
           sleep 0.2
         done
-        sudo pkill -9 -f "overlaybd-ublkd --socket-path $W/ublkd.sock" || true
+        sudo pkill -9 -x overlaybd-ublkd || true
+        wait "$dpid" 2>/dev/null || true
         cat "$W/ublkd.log" 2>/dev/null | tail -40 || true
         if [ $rc -ne 0 ]; then
           echo "::error::ublk pool stress failed"
@@ -415,6 +419,92 @@ jobs:
         fi
         if ls /dev/ublkb* >/dev/null 2>&1; then
           echo "::error::ublk devices left after daemon shutdown"
+          ls -l /dev/ublkb* || true
+          exit 1
+        fi
+    - name: E2E Test ublk live snapshot
+      working-directory: ${{github.workspace}}/build
+      shell: bash
+      run: |
+        sudo modprobe ublk_drv || {
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+          sudo modprobe ublk_drv
+        }
+        command -v dmsetup >/dev/null 2>&1 || {
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dmsetup
+        }
+        sudo make install
+        W=$RUNNER_TEMP/ublk-snapshot
+        DM_NAME="obd_snap_delay"
+        LOOP_DEV=""
+        cleanup_dm() {
+          sudo dmsetup resume "$DM_NAME" >/dev/null 2>&1 || true
+          sudo umount "$W/slowfs" >/dev/null 2>&1 || true
+          sudo dmsetup remove "$DM_NAME" >/dev/null 2>&1 || true
+          if [ -n "$LOOP_DEV" ]; then
+            sudo losetup -d "$LOOP_DEV" >/dev/null 2>&1 || true
+          fi
+        }
+        trap cleanup_dm EXIT
+        rm -rf "$W"
+        mkdir -p "$W/work" "$W/cache" "$W/slowfs"
+        truncate -s 64M "$W/backing.img"
+        LOOP_DEV=$(sudo losetup -f --show "$W/backing.img")
+        SECTORS=$(sudo blockdev --getsz "$LOOP_DEV")
+        sudo dmsetup create "$DM_NAME" --table "0 $SECTORS linear $LOOP_DEV 0"
+        sudo mkfs.ext4 -q "/dev/mapper/$DM_NAME"
+        sudo mount "/dev/mapper/$DM_NAME" "$W/slowfs"
+        # ioEngine: 1 (libaio + O_DIRECT) so the dmsetup-suspended write yields in io_worker.
+        # Include serviceConfig.enable=true to verify ublk disables the legacy /snapshot HTTP server.
+        echo "{\"logConfig\":{\"logLevel\":1,\"logPath\":\"$W/ublkd.log\"},\"cacheConfig\":{\"cacheType\":\"file\",\"cacheDir\":\"$W/cache\",\"cacheSizeGB\":1},\"gzipCacheConfig\":{\"enable\":false},\"credentialConfig\":{\"mode\":\"file\",\"path\":\"$W/cred.json\"},\"serviceConfig\":{\"enable\":true,\"address\":\"http://127.0.0.1:19862\"},\"ioEngine\":1,\"workpoolSize\":4,\"download\":{\"enable\":false},\"p2pConfig\":{\"enable\":false},\"exporterConfig\":{\"enable\":false,\"uriPrefix\":\"/metrics\",\"port\":9863,\"updateInterval\":1000000}}" > "$W/service.json"
+        /opt/overlaybd/bin/overlaybd-create "$W/base.data" "$W/base.index" 1
+        /opt/overlaybd/bin/overlaybd-commit --seal "$W/base.data" "$W/base.index"
+        sudo /opt/overlaybd/bin/overlaybd-ublkd \
+          --socket-path "$W/ublkd.sock" \
+          --service-config "$W/service.json" \
+          --cache-dir "$W/cache" \
+          --pool-low 2 --pool-high 2 --pool-size-gb 1 \
+          > "$W/daemon.out" 2>&1 &
+        dpid=$!
+        ready=no
+        for _ in $(seq 1 150); do
+          if [ -S "$W/ublkd.sock" ]; then ready=yes; break; fi
+          sudo kill -0 "$dpid" 2>/dev/null || break
+          sleep 0.2
+        done
+        if [ "$ready" != yes ]; then
+          echo "::error::overlaybd-ublkd did not come up for snapshot E2E"
+          cat "$W/daemon.out" || true
+          sudo kill "$dpid" 2>/dev/null || true
+          exit 1
+        fi
+        if ss -tln | grep -q ':19862 '; then
+          echo "::error::legacy TCMU /snapshot HTTP server must stay disabled in ublkd"
+          exit 1
+        fi
+        rc=0
+        sudo python3 ${{github.workspace}}/src/ublk/test/snapshot_e2e.py \
+          "$W/ublkd.sock" "$W/work" "$W/base.data" \
+          --dm-name "$DM_NAME" --slow-dir "$W/slowfs" || rc=$?
+        sudo curl -fsS --unix-socket "$W/ublkd.sock" -X POST http://localhost/v1/shutdown >/dev/null 2>&1 || \
+          sudo pkill -TERM -x overlaybd-ublkd || true
+        for _ in $(seq 1 100); do
+          if ! pgrep -x overlaybd-ublkd >/dev/null 2>&1 && [ -z "$(find /dev -maxdepth 1 -name 'ublkb*' 2>/dev/null)" ]; then
+            break
+          fi
+          sleep 0.2
+        done
+        sudo pkill -9 -x overlaybd-ublkd || true
+        wait "$dpid" 2>/dev/null || true
+        cat "$W/ublkd.log" 2>/dev/null | tail -40 || true
+        if [ $rc -ne 0 ]; then
+          echo "::error::ublk live snapshot E2E failed"
+          exit $rc
+        fi
+        if ls /dev/ublkb* >/dev/null 2>&1; then
+          echo "::error::ublk devices left after snapshot E2E shutdown"
           ls -l /dev/ublkb* || true
           exit 1
         fi

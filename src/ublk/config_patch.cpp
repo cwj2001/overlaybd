@@ -15,8 +15,10 @@
 */
 #include "config_patch.h"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <unistd.h>
 
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
@@ -35,22 +37,73 @@ std::string ublk_image_cache_key(const std::string &canonical_path) {
     return buf;
 }
 
-bool ublk_config_has_upper(const std::string &image_json) {
+std::vector<std::string> ublk_config_upper_paths(const std::string &image_json) {
+    std::vector<std::string> paths;
     rapidjson::Document doc;
     doc.Parse(image_json.c_str());
     if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("upper"))
-        return false;
+        return paths;
     const auto &upper = doc["upper"];
     if (!upper.IsObject())
-        return false;
+        return paths;
     // mirrors init_image_file(): an upper is effective when any of its
-    // layer paths is set (index/data for LSMT, target for turboOCI)
-    for (const char *key : {"index", "data", "target"}) {
+    // layer paths is set (index/data for LSMT, target/gzipIndex for turboOCI)
+    for (const char *key : {"data", "index", "target", "gzipIndex"}) {
         if (upper.HasMember(key) && upper[key].IsString() &&
             upper[key].GetStringLength() > 0)
-            return true;
+            paths.emplace_back(upper[key].GetString(), upper[key].GetStringLength());
     }
-    return false;
+    return paths;
+}
+
+std::vector<std::string> ublk_config_lower_paths(const std::string &image_json) {
+    std::vector<std::string> paths;
+    rapidjson::Document doc;
+    doc.Parse(image_json.c_str());
+    if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("lowers"))
+        return paths;
+    const auto &lowers = doc["lowers"];
+    if (!lowers.IsArray())
+        return paths;
+    for (rapidjson::SizeType i = 0; i < lowers.Size(); i++) {
+        const auto &layer = lowers[i];
+        if (!layer.IsObject())
+            continue;
+        // Mirror ImageFile::open_localfile() candidate priority: pick only the
+        // first existing local data file (file before dir/{overlaybd.commit,
+        // .commit,overlaybd.sealed}) so unused fallback entries never reject
+        // a valid mount.
+        std::vector<std::string> data_candidates;
+        if (layer.HasMember("file") && layer["file"].IsString() &&
+            layer["file"].GetStringLength() > 0) {
+            data_candidates.emplace_back(layer["file"].GetString(),
+                                         layer["file"].GetStringLength());
+        }
+        if (layer.HasMember("dir") && layer["dir"].IsString() &&
+            layer["dir"].GetStringLength() > 0) {
+            std::string dir(layer["dir"].GetString(), layer["dir"].GetStringLength());
+            data_candidates.push_back(dir + "/overlaybd.commit");
+            data_candidates.push_back(dir + "/.commit");
+            data_candidates.push_back(dir + "/overlaybd.sealed");
+        }
+        for (const auto &cand : data_candidates) {
+            if (::access(cand.c_str(), F_OK) == 0 ||
+                (errno != ENOENT && errno != ENOTDIR)) {
+                paths.push_back(cand);
+                break;
+            }
+        }
+        for (const char *key : {"targetFile", "gzipIndex"}) {
+            if (layer.HasMember(key) && layer[key].IsString() &&
+                layer[key].GetStringLength() > 0)
+                paths.emplace_back(layer[key].GetString(), layer[key].GetStringLength());
+        }
+    }
+    return paths;
+}
+
+bool ublk_config_has_upper(const std::string &image_json) {
+    return !ublk_config_upper_paths(image_json).empty();
 }
 
 int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache_dir,
@@ -77,8 +130,16 @@ int ublk_patch_cache_dirs(const std::string &base_json, const std::string &cache
     // legacy top-level field (used when cacheConfig.cacheType is empty)
     set_str(doc, "registryCacheDir", registry_dir);
     // gzip cache has its own directory; only patch if the section exists
-    if (doc.HasMember("gzipCacheConfig"))
+    if (doc.HasMember("gzipCacheConfig") && doc["gzipCacheConfig"].IsObject())
         set_str(doc["gzipCacheConfig"], "cacheDir", gzip_dir);
+    // ublk snapshots must go through overlaybd-ublkd's POST /v1/snapshot
+    // (which drains queue I/O and hands off RW locks), never the legacy TCMU
+    // /snapshot HTTP server.
+    if (doc.HasMember("serviceConfig") && doc["serviceConfig"].IsObject()) {
+        auto &sc = doc["serviceConfig"];
+        sc.RemoveMember("enable");
+        sc.AddMember(rapidjson::Value("enable", alloc), rapidjson::Value(false), alloc);
+    }
 
     rapidjson::StringBuffer sb;
     rapidjson::Writer<rapidjson::StringBuffer> writer(sb);

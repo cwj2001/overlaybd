@@ -102,6 +102,28 @@ int ublkd_parse_resize(const std::string &body, UblkdResizeRequest &req,
     return 0;
 }
 
+int ublkd_parse_snapshot(const std::string &body, UblkdSnapshotRequest &req,
+                         std::string &err) {
+    rapidjson::Document doc;
+    doc.Parse(body.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) {
+        err = "request body is not a JSON object";
+        return -1;
+    }
+    if (!doc.HasMember("dev_id") || !doc["dev_id"].IsInt() || doc["dev_id"].GetInt() < 0) {
+        err = "missing or invalid field: dev_id";
+        return -1;
+    }
+    if (!doc.HasMember("config") || !doc["config"].IsString() ||
+        doc["config"].GetStringLength() == 0) {
+        err = "missing required field: config";
+        return -1;
+    }
+    req.dev_id = doc["dev_id"].GetInt();
+    req.config = doc["config"].GetString();
+    return 0;
+}
+
 int ublkd_parse_acquire(const std::string &body, UblkdAcquireRequest &req,
                         std::string &err) {
     rapidjson::Document doc;

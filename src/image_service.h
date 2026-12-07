@@ -57,6 +57,8 @@ public:
     ~ImageService();
     int init();
     ImageFile *create_image_file(const char *image_config_path, const std::string &dev_id);
+    ImageFile *create_image_file(const char *image_config_path, const std::string &dev_id,
+                                 const std::string *preloaded_bytes);
     // bool enable_acceleration(GlobalFs *global_fs, ImageConfigNS::P2PConfig conf);
     bool enable_acceleration();
     int register_image_file(const std::string& dev_id, ImageFile* file);

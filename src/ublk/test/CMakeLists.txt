@@ -22,3 +22,23 @@ add_test(
     NAME ublk_dispatch_test
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/ublk_dispatch_test
 )
+
+add_executable(ublk_rwlock_test ublk_rwlock_test.cpp)
+target_link_libraries(ublk_rwlock_test
+    ublk_frontend_lib
+    photon_static
+    overlaybd_image_lib
+    libublksrv_static
+    ${CURL_LIBRARIES}
+    ${OPENSSL_SSL_LIBRARY}
+    ${OPENSSL_CRYPTO_LIBRARY}
+    ${AIO_LIBRARIES}
+    gtest
+    gtest_main
+    pthread
+)
+
+add_test(
+    NAME ublk_rwlock_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/ublk_rwlock_test
+)

@@ -569,13 +569,21 @@ bool ImageService::enable_acceleration() {
 }
 
 ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id) {
+    return create_image_file(config_path, dev_id, nullptr);
+}
+
+ImageFile *ImageService::create_image_file(const char *config_path, const std::string &dev_id,
+                                           const std::string *preloaded_bytes) {
     ImageConfigNS::GlobalConfig defaultDlCfg;
     if (!defaultDlCfg.ParseJSON(m_config_path)) {
         LOG_WARN("default download config parse failed, ignore");
     }
     ImageConfigNS::ImageConfig cfg;
-    if (!cfg.ParseJSON(config_path)) {
-        LOG_ERROR_RETURN(0, nullptr, "error parse image config");
+    bool parsed = preloaded_bytes != nullptr
+                      ? cfg.ParseJSONStream(*preloaded_bytes)
+                      : cfg.ParseJSON(config_path);
+    if (!parsed) {
+        LOG_ERROR_RETURN(EINVAL, nullptr, "error parse image config");
     }
     if (!cfg.IsObject()) {
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);

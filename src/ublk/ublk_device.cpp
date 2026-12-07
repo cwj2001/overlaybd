@@ -137,6 +137,7 @@ UblkDevice::~UblkDevice() {
     teardown();
     if (cache_lock_fd_ >= 0)
         close(cache_lock_fd_);
+    rw_lock_.reset();
     if (swap_efd_ >= 0)
         close(swap_efd_);
 }
@@ -150,6 +151,7 @@ struct QueueCtx {
     photon::ThreadPoolBase *pool = nullptr;
     UblkIOTarget *target = nullptr;
     uint32_t inflight = 0;
+    photon::condition_variable drained_cv;
 };
 
 struct IOJob {
@@ -172,7 +174,8 @@ static void *io_worker(void *arg) {
     // as the queue loop, no eventfd needed).
     io_uring_submit(job->q->ring_ptr);
 
-    ctx->inflight--;
+    if (--ctx->inflight == 0)
+        ctx->drained_cv.notify_all();
     delete job;
     return nullptr;
 }
@@ -242,6 +245,15 @@ struct UblkDevice::SwapRequest {
     bool applied = false;
 };
 
+struct UblkDevice::SnapshotRequest {
+    std::string config_path;
+    std::string config_bytes;
+    std::function<int()> before_commit;
+    photon::semaphore done;
+    int ret = -1;
+    int saved_errno = 0;
+};
+
 void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *started,
                             int *init_ret) {
     auto ioengine = imgservice_->global_conf.ioEngine();
@@ -284,10 +296,13 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
     started->signal(1);
 
     // waker coroutine: turns a cross-thread eventfd write into an in-vcpu
-    // interrupt of this loop, so a posted swap is picked up immediately
-    // instead of after the next ring-fd timeout (see swap_efd_ in the header)
+    // interrupt of this loop, so a posted swap/snapshot is picked up immediately
+    // instead of after the next ring-fd timeout (see swap_efd_ in the header).
+    // Only interrupt while loop_th is parked in wait_for_fd_readable so we never
+    // inject a spurious EINTR into create_snapshot() or queue draining.
     photon::thread *loop_th = photon::CURRENT;
     bool waker_stop = false;
+    bool in_ring_wait = false;
     photon::semaphore waker_done;
     photon::thread_create11([&] {
         while (!waker_stop) {
@@ -295,21 +310,58 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
                 uint64_t v = 0;
                 ssize_t n = read(swap_efd_, &v, sizeof(v));
                 (void)n;
-                if (!waker_stop)
+                if (!waker_stop && in_ring_wait)
                     photon::thread_interrupt(loop_th, EINTR); // same vcpu
             }
         }
         waker_done.signal(1);
     });
 
+    auto has_pending_snapshot = [&]() -> bool {
+        std::lock_guard<std::mutex> g(snapshot_mtx_);
+        return snapshot_pending_ != nullptr;
+    };
+    auto take_pending_snapshot = [&]() -> std::shared_ptr<SnapshotRequest> {
+        std::lock_guard<std::mutex> g(snapshot_mtx_);
+        return std::move(snapshot_pending_);
+    };
+
     while (true) {
+        // Snapshot drain point: pause new CQE reaping while a snapshot is
+        // queued so sustained guest I/O cannot starve inflight == 0. In-flight
+        // io_worker coroutines complete on this vcpu and signal drained_cv.
+        if (has_pending_snapshot()) {
+            while (ctx.inflight > 0) {
+                ctx.drained_cv.wait_no_lock(200UL * 1000);
+                if ((ublksrv_queue_state(q) & UBLKSRV_QUEUE_STOPPING) ||
+                    !has_pending_snapshot())
+                    break;
+            }
+            if (ctx.inflight == 0 && !(ublksrv_queue_state(q) & UBLKSRV_QUEUE_STOPPING)) {
+                auto snap = take_pending_snapshot();
+                if (snap != nullptr) {
+                    errno = 0;
+                    snap->ret = file_->create_snapshot(snap->config_path.c_str(),
+                                                       &snap->config_bytes,
+                                                       snap->before_commit);
+                    snap->saved_errno = (snap->ret == 0) ? 0 : errno;
+                    snap->done.signal(1);
+                    continue;
+                }
+            }
+            if ((ublksrv_queue_state(q) & UBLKSRV_QUEUE_STOPPING) && ctx.inflight == 0)
+                break;
+        }
+
+        in_ring_wait = true;
         int ret = photon::wait_for_fd_readable(q->ring_ptr->ring_fd, 1000UL * 1000);
+        in_ring_wait = false;
         if (ret == 0) {
             // CQEs pending: reap without waiting; this drives handle_io_async
             // and the internal queue state machine (STOPPING etc.)
             ublksrv_queue_reap_events(q);
         } else if (errno != ETIMEDOUT && errno != EINTR) {
-            // EINTR is the waker telling us a swap is pending
+            // EINTR is the waker telling us a swap/snapshot is pending
             LOG_ERROR("wait on ring fd failed: `", strerror(errno));
             break;
         }
@@ -330,6 +382,19 @@ void UblkDevice::queue_loop(const struct ublksrv_dev *dev, photon::semaphore *st
 
         if ((ublksrv_queue_state(q) & UBLKSRV_QUEUE_STOPPING) && ctx.inflight == 0)
             break;
+    }
+
+    // Fail any pending snapshot now that the queue loop is exiting.
+    std::shared_ptr<SnapshotRequest> canceled_snap;
+    {
+        std::lock_guard<std::mutex> g(snapshot_mtx_);
+        snapshot_closed_ = true;
+        canceled_snap = std::move(snapshot_pending_);
+    }
+    if (canceled_snap != nullptr) {
+        canceled_snap->ret = -1;
+        canceled_snap->saved_errno = ESHUTDOWN;
+        canceled_snap->done.signal(1);
     }
 
     // Drain phase: official daemons only deinit after ublksrv_process_io()
@@ -547,8 +612,10 @@ static int lock_dir(const std::string &dir, int &fd_out) {
         return -1;
     }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
         close(fd);
-        return -2;
+        errno = err;
+        return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
     }
     fd_out = fd;
     return 0;
@@ -579,9 +646,12 @@ int UblkDevice::setup_cache_root(const UblkDeviceOpts &opts, std::string &cache_
         return -1;
     }
 
-    std::ifstream img_in(resolved);
-    std::string image_json((std::istreambuf_iterator<char>(img_in)),
-                           std::istreambuf_iterator<char>());
+    if (overlaybd_read_config_file(resolved, cli_image_json_) != 0) {
+        last_error_ = "image config " + opts.image_config_path + ": " + strerror(errno);
+        fprintf(stderr, "overlaybd-ublk: %s\n", last_error_.c_str());
+        return -1;
+    }
+    const std::string &image_json = cli_image_json_;
     bool writable = ublk_config_has_upper(image_json);
 
     std::string base =
@@ -619,6 +689,17 @@ int UblkDevice::setup_cache_root(const UblkDeviceOpts &opts, std::string &cache_
         } else if (r == -1) {
             last_error_ = "cannot create cache directories under " + image_root;
         }
+        if (r == 0) {
+            int lr = ublk_acquire_rw_lock(opts.image_config_path, image_json,
+                                          opts.cache_dir, rw_lock_, false);
+            if (lr != 0) {
+                last_error_ = (lr == -2)
+                                  ? "lower layer is currently locked for writing"
+                                  : "cannot acquire lower layer lock";
+                fprintf(stderr, "overlaybd-ublk: %s\n", last_error_.c_str());
+                return -1;
+            }
+        }
         return r == 0 ? 0 : -1;
     }
 
@@ -632,7 +713,31 @@ int UblkDevice::setup_cache_root(const UblkDeviceOpts &opts, std::string &cache_
         } else if (r == -1) {
             last_error_ = "cannot create cache directories under " + image_root;
         }
-        return r == 0 ? 0 : -1;
+        if (r != 0)
+            return -1;
+        int ur = ublk_acquire_rw_lock(opts.image_config_path, image_json,
+                                      opts.cache_dir, rw_lock_, false);
+        if (ur == -2) {
+            last_error_ = "writable upper layer already mounted by another "
+                          "daemon or CLI process";
+            fprintf(stderr, "overlaybd-ublk: %s\n", last_error_.c_str());
+            return -1;
+        }
+        if (ur != 0) {
+            last_error_ = "cannot acquire writable upper lock under " + base;
+            return -1;
+        }
+        return 0;
+    }
+
+    int lr = ublk_acquire_rw_lock(opts.image_config_path, image_json,
+                                  opts.cache_dir, rw_lock_, false);
+    if (lr != 0) {
+        last_error_ = (lr == -2)
+                          ? "lower layer is currently locked for writing"
+                          : "cannot acquire lower layer lock";
+        fprintf(stderr, "overlaybd-ublk: %s\n", last_error_.c_str());
+        return -1;
     }
 
     for (int i = 0; i < 64; i++) {
@@ -705,6 +810,7 @@ void UblkDevice::cleanup_failed_start(bool dev_added) {
     target_ = nullptr;
     delete file_;
     file_ = nullptr;
+    rw_lock_.reset();
     dev_id_ = -1;
 }
 
@@ -736,36 +842,520 @@ int ublk_daemon_setup_cache(const std::string &cache_base,
                                        patched_config);
 }
 
-// Daemon path: cross-process exclusion for writable images. The daemon
-// shares one cache tree, so it takes no per-image cache instance -- but a
-// writable image mounted here AND by a single-device CLI process would
-// still corrupt the upper layer. Reuse the per-image lock file
-// (<base>/<image-key>/inst0/.lock) as lock-only, no cache subdirs, so both
-// worlds exclude each other as long as they share the cache base.
-int UblkDevice::acquire_rw_image_lock(const UblkDeviceOpts &opts) {
-    char resolved[PATH_MAX];
-    if (realpath(opts.image_config_path.c_str(), resolved) == nullptr) {
-        LOG_ERROR("realpath(`) failed: `", opts.image_config_path.c_str(),
-                  strerror(errno));
-        return -1;
-    }
-    std::ifstream in(resolved);
-    std::string image_json((std::istreambuf_iterator<char>(in)),
-                           std::istreambuf_iterator<char>());
-    if (!ublk_config_has_upper(image_json))
-        return 0; // read-only: shared cache, in-process locks suffice
+UblkRwLock::UblkRwLock(UblkRwLock &&other) noexcept
+    : config_lock_fd(other.config_lock_fd),
+      upper_path_fds(std::move(other.upper_path_fds)),
+      upper_inode_fds(std::move(other.upper_inode_fds)),
+      lower_inode_fds(std::move(other.lower_inode_fds)),
+      lower_guards(std::move(other.lower_guards)),
+      retained_fds(std::move(other.retained_fds)),
+      locked_upper_keys(std::move(other.locked_upper_keys)) {
+    other.config_lock_fd = -1;
+}
 
-    std::string base =
-        opts.cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : opts.cache_dir;
-    std::string inst0 = base + "/" + ublk_image_cache_key(resolved) + "/inst0";
-    int r = lock_dir(inst0, cache_lock_fd_);
-    if (r == -2) {
-        LOG_ERROR("writable image ` already mounted (another daemon or CLI "
-                  "process holds `/.lock)",
-                  resolved, inst0.c_str());
+UblkRwLock &UblkRwLock::operator=(UblkRwLock &&other) noexcept {
+    if (this != &other) {
+        reset();
+        config_lock_fd = other.config_lock_fd;
+        other.config_lock_fd = -1;
+        upper_path_fds = std::move(other.upper_path_fds);
+        upper_inode_fds = std::move(other.upper_inode_fds);
+        lower_inode_fds = std::move(other.lower_inode_fds);
+        lower_guards = std::move(other.lower_guards);
+        retained_fds = std::move(other.retained_fds);
+        locked_upper_keys = std::move(other.locked_upper_keys);
+    }
+    return *this;
+}
+
+UblkRwLock::~UblkRwLock() {
+    reset();
+}
+
+static void close_fds(std::vector<int> &fds) {
+    for (int fd : fds) {
+        if (fd >= 0)
+            close(fd);
+    }
+    fds.clear();
+}
+
+void UblkRwLock::reset() {
+    if (config_lock_fd >= 0) {
+        close(config_lock_fd);
+        config_lock_fd = -1;
+    }
+    close_fds(upper_path_fds);
+    close_fds(upper_inode_fds);
+    close_fds(lower_inode_fds);
+    for (auto &g : lower_guards) {
+        if (g.fd >= 0)
+            close(g.fd);
+    }
+    lower_guards.clear();
+    close_fds(retained_fds);
+    locked_upper_keys.clear();
+}
+
+static std::string lower_guard_path(const std::string &base, dev_t dev, ino_t ino) {
+    return base + "/lower_guards/" + std::to_string((unsigned long long)dev) + "_" +
+           std::to_string((unsigned long long)ino);
+}
+
+// Acquire LOCK_SH on <base>/lower_guards/<dev>_<ino>. Returns 0 = locked,
+// -2 = contention, -1 = error (errno preserved).
+static int acquire_lower_guard_shared(const std::string &base, dev_t dev, ino_t ino,
+                                      int &fd_out) {
+    fd_out = -1;
+    std::string dir = base + "/lower_guards";
+    if (mkdir_p(dir, 0755) != 0)
+        return -1;
+    std::string gpath = lower_guard_path(base, dev, ino);
+    int fd = open(gpath.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return -1;
+    if (flock(fd, LOCK_SH | LOCK_NB) != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
+    }
+    fd_out = fd;
+    return 0;
+}
+
+// Non-blocking writer barrier check for (dev, ino) inside base. Must be called
+// AFTER acquiring LOCK_EX on the data inode fd. Returns 0 if unguarded (or no
+// guard file exists), -2 on contention, -1 on error (errno preserved).
+static int check_lower_guard_for_writer(const std::string &base, dev_t dev, ino_t ino) {
+    if (base.empty())
+        return 0;
+    std::string gpath = lower_guard_path(base, dev, ino);
+    int gfd = open(gpath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (gfd < 0) {
+        int err = errno;
+        if (err == ENOENT || err == ENOTDIR)
+            return 0;
+        errno = err;
         return -1;
     }
-    return r == 0 ? 0 : -1;
+    if (flock(gfd, LOCK_EX | LOCK_NB) != 0) {
+        int err = errno;
+        close(gfd);
+        errno = err;
+        return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
+    }
+    close(gfd);
+    return 0;
+}
+
+static bool fds_hold_inode(const std::vector<int> &fds, dev_t dev, ino_t ino) {
+    for (int fd : fds) {
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0 && st.st_dev == dev && st.st_ino == ino)
+            return true;
+    }
+    return false;
+}
+
+// Only checks confirmed-locked inode fds matching lock_op (never retained_fds,
+// and never skips LOCK_EX just because lower_inode_fds holds LOCK_SH).
+static bool lock_holds_inode(const UblkRwLock &lock, int lock_op, dev_t dev, ino_t ino) {
+    if (lock_op == LOCK_EX)
+        return fds_hold_inode(lock.upper_inode_fds, dev, ino);
+    return fds_hold_inode(lock.lower_inode_fds, dev, ino);
+}
+
+// Acquire LOCK_EX or LOCK_SH on a regular file inode without ever blocking on
+// FIFOs or device nodes. When lock_op == LOCK_EX and guard_base is non-empty,
+// also verifies no pre-commit lower_guard holds LOCK_SH for (dev, ino).
+// Returns: 0 = locked (fd_out >= 0), 1 = skipped (missing when allowed, or
+// inode already in seen_inodes / skip_lock), -3 = non-regular file
+// (errno = EINVAL), -2 = contention, -1 = error.
+static int acquire_inode_lock(const std::string &path, int lock_op,
+                              bool require_exists,
+                              const std::string &guard_base,
+                              const UblkRwLock *skip_lock,
+                              std::vector<std::pair<dev_t, ino_t>> &seen_inodes,
+                              int &fd_out,
+                              int (*flock_fn)(int, int) = ::flock) {
+    if (flock_fn == nullptr)
+        flock_fn = ::flock;
+    fd_out = -1;
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        int err = errno;
+        if (!require_exists && (err == ENOENT || err == ENOTDIR))
+            return 1;
+        if (err == ENXIO || err == ENODEV) {
+            struct stat st;
+            if (stat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+                errno = EINVAL;
+                return -3;
+            }
+        }
+        errno = err;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        errno = EINVAL;
+        return -3;
+    }
+    std::pair<dev_t, ino_t> id(st.st_dev, st.st_ino);
+    if ((skip_lock != nullptr && lock_holds_inode(*skip_lock, lock_op, st.st_dev, st.st_ino)) ||
+        std::find(seen_inodes.begin(), seen_inodes.end(), id) != seen_inodes.end()) {
+        close(fd);
+        return 1;
+    }
+    if (flock_fn(fd, lock_op | LOCK_NB) != 0) {
+        int err = errno;
+        close(fd);
+        errno = err;
+        return (err == EWOULDBLOCK || err == EAGAIN) ? -2 : -1;
+    }
+    if (lock_op == LOCK_EX && !guard_base.empty()) {
+        int gr = check_lower_guard_for_writer(guard_base, st.st_dev, st.st_ino);
+        if (gr != 0) {
+            int err = errno;
+            close(fd);
+            errno = err;
+            return gr;
+        }
+    }
+    seen_inodes.push_back(id);
+    fd_out = fd;
+    return 0;
+}
+
+static std::vector<std::string> canonical_sorted_paths(const std::vector<std::string> &raw) {
+    std::vector<std::string> out;
+    out.reserve(raw.size());
+    for (const auto &p : raw) {
+        std::string cp = overlaybd_canonicalize_path(p);
+        if (!cp.empty())
+            out.push_back(std::move(cp));
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+void UblkRwLock::handoff_after_snapshot(UblkRwLock &next,
+                                        const std::string &new_cfg_json,
+                                        int (*flock_fn)(int, int)) {
+    if (flock_fn == nullptr)
+        flock_fn = ::flock;
+    auto lower_paths = canonical_sorted_paths(ublk_config_lower_paths(new_cfg_json));
+    std::vector<std::pair<dev_t, ino_t>> lower_inodes;
+    bool lower_stat_failed = false;
+    for (const auto &lp : lower_paths) {
+        struct stat st;
+        if (stat(lp.c_str(), &st) == 0) {
+            if (S_ISREG(st.st_mode))
+                lower_inodes.emplace_back(st.st_dev, st.st_ino);
+        } else if (errno != ENOENT && errno != ENOTDIR) {
+            LOG_ERROR("stat(`) failed during snapshot lock handoff (`); retaining pre-commit guards",
+                      lp.c_str(), strerror(errno));
+            lower_stat_failed = true;
+        }
+    }
+    // Transfer pre-commit inode lower guards (already holding confirmed
+    // LOCK_SH before commit) for the sealed lower before downgrading data fds.
+    for (auto &g : next.lower_guards) {
+        if (g.fd < 0)
+            continue;
+        std::pair<dev_t, ino_t> gid(g.dev, g.ino);
+        if (lower_stat_failed ||
+            std::find(lower_inodes.begin(), lower_inodes.end(), gid) != lower_inodes.end()) {
+            lower_guards.push_back(g);
+            g.fd = -1;
+        }
+    }
+    // Downgrade the old upper data inode fd from LOCK_EX to LOCK_SH while its
+    // path lock is still held. Confirmed LOCK_SH fds move to lower_inode_fds;
+    // unconfirmed fds move to retained_fds so lock_holds_inode() never mistakes
+    // them for confirmed LOCK_SH.
+    for (int &fd : upper_inode_fds) {
+        if (fd < 0)
+            continue;
+        if (lower_stat_failed) {
+            retained_fds.push_back(fd);
+            fd = -1;
+            continue;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            LOG_ERROR("fstat failed during snapshot lock handoff (`); retaining fd",
+                      strerror(errno));
+            retained_fds.push_back(fd);
+            fd = -1;
+            continue;
+        }
+        std::pair<dev_t, ino_t> id(st.st_dev, st.st_ino);
+        if (std::find(lower_inodes.begin(), lower_inodes.end(), id) != lower_inodes.end()) {
+            if (flock_fn(fd, LOCK_SH | LOCK_NB) == 0) {
+                lower_inode_fds.push_back(fd);
+                fd = -1;
+            } else {
+                LOG_ERROR("failed to downgrade sealed upper inode lock to LOCK_SH (`); pre-commit inode guard remains active",
+                          strerror(errno));
+                retained_fds.push_back(fd);
+                fd = -1;
+            }
+        }
+    }
+    // Swap soon-to-be-discarded upper inode fds into next before the defensive
+    // loop so lock_holds_inode(*this, ...) only sees confirmed locks.
+    upper_inode_fds.swap(next.upper_inode_fds);
+    // Defensive: ensure any newly-referenced lower without a confirmed LOCK_SH
+    // data fd acquires one before releasing old upper path locks.
+    std::vector<std::pair<dev_t, ino_t>> seen;
+    for (const auto &lp : lower_paths) {
+        int lfd = -1;
+        int ir = acquire_inode_lock(lp, LOCK_SH, false, "", this, seen, lfd, flock_fn);
+        if (ir == 0 && lfd >= 0) {
+            lower_inode_fds.push_back(lfd);
+        } else if (ir < 0) {
+            LOG_ERROR("failed to acquire shared lock on lower ` after snapshot: `",
+                      lp.c_str(), strerror(errno));
+        }
+    }
+    upper_path_fds.swap(next.upper_path_fds);
+    locked_upper_keys.swap(next.locked_upper_keys);
+}
+
+static int acquire_upper_path_locks(const std::vector<std::string> &canonical_paths,
+                                    const std::string &base,
+                                    const UblkRwLock *skip_held,
+                                    UblkRwLock &out_lock) {
+    std::vector<std::pair<dev_t, ino_t>> seen_inodes;
+    for (const auto &cp : canonical_paths) {
+        if (skip_held != nullptr &&
+            std::find(skip_held->locked_upper_keys.begin(),
+                      skip_held->locked_upper_keys.end(),
+                      cp) != skip_held->locked_upper_keys.end())
+            continue;
+        std::string ldir = base + "/upper_locks/" + ublk_image_cache_key(cp);
+        int pfd = -1;
+        int r = lock_dir(ldir, pfd);
+        if (r != 0) {
+            if (r == -2) {
+                LOG_ERROR("writable upper file ` already locked (`/.lock)",
+                          cp.c_str(), ldir.c_str());
+            }
+            out_lock.reset();
+            return r;
+        }
+        out_lock.upper_path_fds.push_back(pfd);
+        out_lock.locked_upper_keys.push_back(cp);
+
+        // If the backing file already exists, also lock its inode directly so
+        // mounts referencing it via hardlinks or other cache dirs are excluded.
+        int ifd = -1;
+        int ir = acquire_inode_lock(cp, LOCK_EX, false, base, skip_held, seen_inodes, ifd);
+        if (ir < 0) {
+            int saved_errno = errno;
+            if (ir == -2) {
+                LOG_ERROR("writable upper file ` inode is already locked", cp.c_str());
+            } else if (ir == -3) {
+                LOG_ERROR("writable upper path ` is not a regular file", cp.c_str());
+            } else {
+                LOG_ERROR("failed locking upper inode `: `", cp.c_str(), strerror(saved_errno));
+            }
+            out_lock.reset();
+            errno = saved_errno;
+            return ir;
+        }
+        if (ir == 0 && ifd >= 0)
+            out_lock.upper_inode_fds.push_back(ifd);
+    }
+    return 0;
+}
+
+static int acquire_lower_shared_locks(const std::string &image_json, UblkRwLock &lock) {
+    auto lower_paths = canonical_sorted_paths(ublk_config_lower_paths(image_json));
+    std::vector<std::pair<dev_t, ino_t>> seen_inodes;
+    for (const auto &lp : lower_paths) {
+        int lfd = -1;
+        int ir = acquire_inode_lock(lp, LOCK_SH, false, "", nullptr, seen_inodes, lfd);
+        if (ir < 0) {
+            int saved_errno = errno;
+            if (ir == -2) {
+                LOG_ERROR("lower file ` is locked exclusively by another writer", lp.c_str());
+            } else if (ir == -3) {
+                LOG_ERROR("lower path ` is not a regular file", lp.c_str());
+            } else {
+                LOG_ERROR("failed locking lower file `: `", lp.c_str(), strerror(saved_errno));
+            }
+            errno = saved_errno;
+            return ir;
+        }
+        if (ir == 0 && lfd >= 0)
+            lock.lower_inode_fds.push_back(lfd);
+    }
+    return 0;
+}
+
+int ublk_acquire_rw_lock(const std::string &image_config_path,
+                         const std::string &image_json,
+                         const std::string &cache_dir, UblkRwLock &lock,
+                         bool lock_config) {
+    lock.reset();
+    auto upper_paths = canonical_sorted_paths(ublk_config_upper_paths(image_json));
+    if (!upper_paths.empty()) {
+        std::string base =
+            cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : cache_dir;
+        if (lock_config) {
+            char resolved[PATH_MAX];
+            if (realpath(image_config_path.c_str(), resolved) == nullptr) {
+                LOG_ERROR("realpath(`) failed: `", image_config_path.c_str(),
+                          strerror(errno));
+                return -1;
+            }
+            std::string inst0 = base + "/" + ublk_image_cache_key(resolved) + "/inst0";
+            int r = lock_dir(inst0, lock.config_lock_fd);
+            if (r == -2) {
+                LOG_ERROR("writable image ` already mounted (another daemon or CLI "
+                          "process holds `/.lock)",
+                          resolved, inst0.c_str());
+                return -2;
+            }
+            if (r != 0)
+                return -1;
+        }
+        int ur = acquire_upper_path_locks(upper_paths, base, nullptr, lock);
+        if (ur != 0)
+            return ur;
+    }
+    int lr = acquire_lower_shared_locks(image_json, lock);
+    if (lr != 0) {
+        lock.reset();
+        return lr;
+    }
+    return 0;
+}
+
+int ublk_acquire_snapshot_upper_locks(const std::string &new_cfg_json,
+                                      const std::string &cache_dir,
+                                      const UblkRwLock &current_lock,
+                                      UblkRwLock &next_lock) {
+    next_lock.reset();
+    auto upper_paths = canonical_sorted_paths(ublk_config_upper_paths(new_cfg_json));
+    if (upper_paths.empty())
+        return 0; // let create_snapshot() report 400 for invalid/RO configs
+    // Reject snapshot configs whose new upper aliases an active lower of this
+    // device (or a lower in the request itself) as invalid config (-3 / 400)
+    // rather than external lock contention (-2 / 409).
+    auto lower_paths = canonical_sorted_paths(ublk_config_lower_paths(new_cfg_json));
+    for (const auto &up : upper_paths) {
+        if (std::find(lower_paths.begin(), lower_paths.end(), up) != lower_paths.end()) {
+            LOG_ERROR("snapshot upper path ` aliases a lower layer", up.c_str());
+            errno = EINVAL;
+            return -3;
+        }
+        struct stat st;
+        if (stat(up.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            bool aliases_own_lower =
+                fds_hold_inode(current_lock.lower_inode_fds, st.st_dev, st.st_ino);
+            for (const auto &g : current_lock.lower_guards) {
+                if (g.fd >= 0 && g.dev == st.st_dev && g.ino == st.st_ino) {
+                    aliases_own_lower = true;
+                    break;
+                }
+            }
+            if (aliases_own_lower) {
+                LOG_ERROR("snapshot upper file ` aliases an active lower inode", up.c_str());
+                errno = EINVAL;
+                return -3;
+            }
+        }
+    }
+    std::string base =
+        cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : cache_dir;
+    return acquire_upper_path_locks(upper_paths, base, &current_lock, next_lock);
+}
+
+int ublk_lock_existing_upper_inodes(const std::string &image_json,
+                                    const std::string &cache_dir,
+                                    UblkRwLock &lock, bool require_all) {
+    auto upper_paths = canonical_sorted_paths(ublk_config_upper_paths(image_json));
+    std::string base =
+        cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : cache_dir;
+    std::vector<std::pair<dev_t, ino_t>> seen_inodes;
+    for (const auto &cp : upper_paths) {
+        int ifd = -1;
+        int ir = acquire_inode_lock(cp, LOCK_EX, require_all, base, &lock, seen_inodes, ifd);
+        if (ir < 0) {
+            int saved_errno = errno;
+            if (ir == -2) {
+                LOG_ERROR("writable upper file ` inode is already locked", cp.c_str());
+            } else if (ir == -3) {
+                LOG_ERROR("writable upper path ` is not a regular file", cp.c_str());
+            } else {
+                LOG_ERROR("failed locking upper inode `: `", cp.c_str(), strerror(saved_errno));
+            }
+            errno = saved_errno;
+            return ir;
+        }
+        if (ir == 0 && ifd >= 0)
+            lock.upper_inode_fds.push_back(ifd);
+    }
+    return 0;
+}
+
+int ublk_prepare_snapshot_lower_guards(const UblkRwLock &current_lock,
+                                       const std::string &cache_dir,
+                                       UblkRwLock &next_lock) {
+    std::string base =
+        cache_dir.empty() ? "/opt/overlaybd/ublk_cache" : cache_dir;
+    std::vector<std::pair<dev_t, ino_t>> seen;
+    std::vector<UblkRwLock::LowerGuard> staged;
+    auto close_staged = [&]() {
+        for (auto &g : staged) {
+            if (g.fd >= 0)
+                close(g.fd);
+        }
+        staged.clear();
+    };
+    for (int fd : current_lock.upper_inode_fds) {
+        if (fd < 0)
+            continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0) {
+            int saved = errno;
+            LOG_ERROR("fstat failed preparing snapshot lower guard: `", strerror(saved));
+            close_staged();
+            errno = saved;
+            return -1;
+        }
+        std::pair<dev_t, ino_t> id(st.st_dev, st.st_ino);
+        if (std::find(seen.begin(), seen.end(), id) != seen.end())
+            continue;
+        seen.push_back(id);
+        int gfd = -1;
+        int gr = acquire_lower_guard_shared(base, st.st_dev, st.st_ino, gfd);
+        if (gr != 0) {
+            int saved = errno;
+            LOG_ERROR("failed acquiring pre-commit lower guard for inode `:`: `",
+                      (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                      strerror(saved));
+            close_staged();
+            errno = saved;
+            return gr;
+        }
+        staged.push_back({st.st_dev, st.st_ino, gfd});
+    }
+    for (const auto &g : staged)
+        next_lock.lower_guards.push_back(g);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +1503,76 @@ int UblkDevice::resize(uint64_t new_size_bytes, bool resize_fs, std::string &err
     return 0;
 }
 
+int UblkDevice::snapshot(const std::string &new_config_path,
+                         const std::string &new_config_bytes,
+                         const std::function<int()> &before_commit,
+                         std::string &err) {
+    if (!writable()) {
+        err = "device is read-only; snapshot applies to writable images only";
+        return -3;
+    }
+    if (queue_exited_.load() || !queue_thread_.joinable()) {
+        err = "device is not running";
+        return -1;
+    }
+    auto req = std::make_shared<SnapshotRequest>();
+    req->config_path = new_config_path;
+    req->config_bytes = new_config_bytes;
+    req->before_commit = before_commit;
+    {
+        std::lock_guard<std::mutex> g(snapshot_mtx_);
+        if (snapshot_closed_ || queue_exited_.load()) {
+            err = "device is not running";
+            return -1;
+        }
+        if (snapshot_pending_ != nullptr) {
+            err = "another snapshot is already pending";
+            return -4;
+        }
+        snapshot_pending_ = req;
+    }
+    if (swap_efd_ >= 0) {
+        uint64_t one = 1;
+        ssize_t n = write(swap_efd_, &one, sizeof(one));
+        (void)n;
+    }
+    if (req->done.wait(1, 30UL * 1000 * 1000) != 0) {
+        bool retracted = false;
+        {
+            std::lock_guard<std::mutex> g(snapshot_mtx_);
+            if (snapshot_pending_ == req) {
+                snapshot_pending_.reset();
+                retracted = true;
+            }
+        }
+        if (retracted) {
+            err = "snapshot timed out waiting for in-flight I/O to drain";
+            return -1;
+        }
+        // Queue thread already claimed req and is running create_snapshot();
+        // wait until completion so the caller does not clear DevState early.
+        req->done.wait(1);
+    }
+    if (req->ret == 0) {
+        LOG_INFO("snapshotted /dev/ublkb` with config `", dev_id_,
+                 new_config_path.c_str());
+        return 0;
+    }
+    int e = req->saved_errno;
+    err = "snapshot failed";
+    if (e != 0) {
+        err += " (";
+        err += strerror(e);
+        err += ")";
+    }
+    if (e == EINVAL || e == ENOENT || e == ENOTDIR || e == EISDIR ||
+        e == ENOTSUP || e == EROFS || e == EXDEV)
+        return -3;
+    if (e == EEXIST || e == EBUSY)
+        return -4;
+    return -1;
+}
+
 uint64_t UblkDevice::dev_sectors() const {
     return image_size() >> 9;
 }
@@ -970,10 +1630,21 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
         LOG_ERROR("no ImageService bound (daemon must inject one)");
         return -1;
     }
-    // daemon path: writable images need cross-process exclusion before the
-    // upper layer is opened (CLI takes its lock in setup_cache_root instead)
-    if (!owns_service_ && acquire_rw_image_lock(opts) != 0)
-        return -1;
+    std::string daemon_cfg_json;
+    if (!owns_service_) {
+        if (overlaybd_read_config_file(opts.image_config_path, daemon_cfg_json) != 0) {
+            int e = errno;
+            last_error_ = "cannot read image config " + opts.image_config_path + ": " +
+                          strerror(e);
+            LOG_ERROR("`", last_error_.c_str());
+            return (e == EINVAL || e == ENOENT || e == ENOTDIR || e == EISDIR) ? -3 : -1;
+        }
+        int lr = ublk_acquire_rw_lock(opts.image_config_path, daemon_cfg_json,
+                                      opts.cache_dir, rw_lock_, true);
+        if (lr != 0)
+            return lr; // -2 on contention, -1 on error
+    }
+    const std::string &cfg_json = owns_service_ ? cli_image_json_ : daemon_cfg_json;
     // registration tag: ImageService keys its device table by this string,
     // so it must be unique. CLI: pid alone (one device per process, matches
     // the log tag). Daemon: many devices share the pid, append a sequence --
@@ -986,12 +1657,23 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
     }
     // open the image before anything ublk-related: dev_size is needed by
     // init_tgt, and a broken config must fail the add command, not the device
-    file_ = imgservice_->create_image_file(opts.image_config_path.c_str(), dev_tag);
+    file_ = imgservice_->create_image_file(opts.image_config_path.c_str(), dev_tag,
+                                           &cfg_json);
     if (file_ == nullptr) {
+        rw_lock_.reset();
         last_error_ = "failed to open image " + opts.image_config_path +
                       " (bad image config or unreachable layer files)";
         LOG_ERROR("failed to open image `", opts.image_config_path.c_str());
         return -1;
+    }
+    int ir = ublk_lock_existing_upper_inodes(cfg_json, opts.cache_dir, rw_lock_, true);
+    if (ir != 0) {
+        delete file_;
+        file_ = nullptr;
+        rw_lock_.reset();
+        last_error_ = (ir == -2) ? "writable upper layer is already locked"
+                                 : "failed to lock upper layer files";
+        return ir;
     }
     target_ = new ImageFileTarget(file_);
 
@@ -1047,6 +1729,10 @@ int UblkDevice::start(const UblkDeviceOpts &opts) {
         return -1;
     }
 
+    {
+        std::lock_guard<std::mutex> g(snapshot_mtx_);
+        snapshot_closed_ = false;
+    }
     photon::semaphore queue_started;
     int queue_init_ret = -1;
     queue_thread_ = std::thread(&UblkDevice::queue_loop, this, dev_, &queue_started,
@@ -1133,6 +1819,7 @@ void UblkDevice::teardown() {
         unlink(patched_config_path_.c_str());
         patched_config_path_.clear();
     }
+    rw_lock_.reset();
 }
 
 int UblkDevice::run(const UblkDeviceOpts &opts, int ready_fd) {

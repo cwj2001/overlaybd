@@ -54,7 +54,7 @@
 
 class UblkdServer : public photon::net::http::HTTPHandler {
 public:
-    enum class DevState { running, resizing, stopping };
+    enum class DevState { running, resizing, snapshotting, stopping };
 
     struct DevEntry {
         std::unique_ptr<UblkDevice> dev;
@@ -64,6 +64,7 @@ public:
         int refcount = 1;         // meaningful when mode_shared
         bool pooled = false;      // came from the warm pool, can be recycled
         int pool_slot = -1;       // which placeholder image to swap back in
+        UblkRwLock rw_lock;       // per-image RW lock for warm-pool leases
     };
 
     UblkdServer(ImageService *service, std::string cache_base)
@@ -139,6 +140,9 @@ public:
             handle_release(body, code, msg);
         } else if (target == "/v1/resize" && req.verb() == photon::net::http::Verb::POST) {
             handle_resize(body, code, msg);
+        } else if (target == "/v1/snapshot" &&
+                   req.verb() == photon::net::http::Verb::POST) {
+            handle_snapshot(body, code, msg);
         } else if (target == "/v1/list") {
             handle_list(code, msg);
         } else if (target == "/v1/pool") {
@@ -182,6 +186,8 @@ private:
         switch (state) {
         case DevState::resizing:
             return "resizing";
+        case DevState::snapshotting:
+            return "snapshotting";
         case DevState::stopping:
             return "stopping";
         default:
@@ -194,10 +200,12 @@ private:
         if (entry.state == DevState::running)
             return false;
         code = 409;
-        msg = ublkd_msg_error("device " + std::to_string(id) +
-                              (entry.state == DevState::resizing
-                                   ? " is being resized; retry"
-                                   : " is being torn down"));
+        const char *reason = " is being torn down";
+        if (entry.state == DevState::resizing)
+            reason = " is being resized; retry";
+        else if (entry.state == DevState::snapshotting)
+            reason = " is being snapshotted; retry";
+        msg = ublkd_msg_error("device " + std::to_string(id) + reason);
         return true;
     }
 
@@ -236,6 +244,16 @@ private:
         opts.cache_dir = cache_base_;
         int ret = dev->start(opts);
         adds_in_flight_.erase(resolved);
+        if (ret == -3) {
+            code = 400;
+            msg = ublkd_msg_error("invalid image config (see daemon log)");
+            return;
+        }
+        if (ret == -2) {
+            code = 409;
+            msg = ublkd_msg_error("writable image is already mounted");
+            return;
+        }
         if (ret != 0) {
             code = 500;
             msg = ublkd_msg_error("device failed to start (see daemon log)");
@@ -322,6 +340,91 @@ private:
         }
     }
 
+    void handle_snapshot(const std::string &body, int &code, std::string &msg) {
+        UblkdSnapshotRequest sreq;
+        std::string err;
+        if (ublkd_parse_snapshot(body, sreq, err) != 0) {
+            code = 400;
+            msg = ublkd_msg_error(err);
+            return;
+        }
+        auto it = devices_.find(sreq.dev_id);
+        if (it == devices_.end()) {
+            code = 404;
+            msg = ublkd_msg_error("no such device: " + std::to_string(sreq.dev_id));
+            return;
+        }
+        if (it->second.mode_shared) {
+            code = 409;
+            msg = ublkd_msg_error("device " + std::to_string(sreq.dev_id) +
+                                  " is shared; snapshot requires an exclusive writable device");
+            return;
+        }
+        if (reject_if_busy(it->second, sreq.dev_id, code, msg))
+            return;
+        std::string new_cfg_bytes;
+        if (overlaybd_read_config_file(sreq.config, new_cfg_bytes) != 0) {
+            int e = errno;
+            code = (e == EINVAL || e == ENOENT || e == ENOTDIR || e == EISDIR) ? 400 : 500;
+            msg = ublkd_msg_error("snapshot config " + sreq.config + ": " + strerror(e));
+            return;
+        }
+        it->second.state = DevState::snapshotting;
+        DEFER(it->second.state = DevState::running);
+        UblkRwLock &cur_lock =
+            it->second.pooled ? it->second.rw_lock : it->second.dev->rw_lock();
+        UblkRwLock next_lock;
+        int lr = ublk_acquire_snapshot_upper_locks(new_cfg_bytes, cache_base_,
+                                                   cur_lock, next_lock);
+        if (lr == -3) {
+            code = 400;
+            msg = ublkd_msg_error("invalid snapshot upper path (see daemon log)");
+            return;
+        }
+        if (lr == -2) {
+            code = 409;
+            msg = ublkd_msg_error("snapshot upper layer is already in use");
+            return;
+        }
+        if (lr != 0) {
+            code = 500;
+            msg = ublkd_msg_error(
+                "cannot acquire snapshot upper lock (see daemon log)");
+            return;
+        }
+        auto before_commit = [&]() -> int {
+            if (next_lock.locked_upper_keys.empty())
+                return 0; // idempotent retry: upper already locked in cur_lock
+            int ir = ublk_lock_existing_upper_inodes(new_cfg_bytes, cache_base_,
+                                                     next_lock, true);
+            if (ir == -2) {
+                errno = EBUSY;
+                return -1;
+            }
+            if (ir != 0)
+                return -1;
+            int gr = ublk_prepare_snapshot_lower_guards(cur_lock, cache_base_, next_lock);
+            if (gr == -2) {
+                errno = EBUSY;
+                return -1;
+            }
+            return gr == 0 ? 0 : -1;
+        };
+        int r = it->second.dev->snapshot(sreq.config, new_cfg_bytes, before_commit, err);
+        if (r == 0) {
+            if (!next_lock.locked_upper_keys.empty()) {
+                cur_lock.handoff_after_snapshot(next_lock, new_cfg_bytes);
+            }
+            code = 200;
+            msg = ublkd_msg_ok();
+            LOG_INFO("ublkd: snapshotted dev ` with config `", sreq.dev_id,
+                     sreq.config.c_str());
+        } else {
+            code = (r == -3) ? 400 : (r == -4) ? 409 : 500;
+            msg = ublkd_msg_error(err);
+        }
+    }
+
     void handle_list(int &code, std::string &msg) {
         std::vector<UblkdDeviceInfo> infos;
         for (auto &kv : devices_) {
@@ -401,13 +504,57 @@ private:
         std::unique_ptr<UblkDevice> dev;
         bool from_pool = false;
         int pool_slot = -1;
+        UblkRwLock pool_rw_lock;
         if (!shared && pool_low_ > 0 && !pool_idle_.empty()) {
+            std::string cfg_json;
+            if (overlaybd_read_config_file(areq.config, cfg_json) != 0) {
+                int e = errno;
+                adds_in_flight_.erase(resolved);
+                code = (e == EINVAL || e == ENOENT || e == ENOTDIR || e == EISDIR) ? 400 : 500;
+                msg = ublkd_msg_error("image config " + areq.config + ": " + strerror(e));
+                return;
+            }
+            int lr = ublk_acquire_rw_lock(areq.config, cfg_json, cache_base_,
+                                          pool_rw_lock, true);
+            if (lr != 0) {
+                adds_in_flight_.erase(resolved);
+                if (lr == -3) {
+                    code = 400;
+                    msg = ublkd_msg_error("invalid image config (see daemon log)");
+                } else if (lr == -2) {
+                    code = 409;
+                    msg = ublkd_msg_error("writable image is already mounted");
+                } else {
+                    code = 500;
+                    msg = ublkd_msg_error(
+                        "cannot acquire writable image lock (see daemon log)");
+                }
+                return;
+            }
             ImageFile *real = service_->create_image_file(areq.config.c_str(),
-                                                         next_dev_tag());
+                                                         next_dev_tag(), &cfg_json);
             if (real == nullptr) {
                 adds_in_flight_.erase(resolved);
                 code = 500;
                 msg = ublkd_msg_error("cannot open image (see daemon log)");
+                return;
+            }
+            int ir = ublk_lock_existing_upper_inodes(cfg_json, cache_base_,
+                                                     pool_rw_lock, true);
+            if (ir != 0) {
+                delete real;
+                adds_in_flight_.erase(resolved);
+                if (ir == -3) {
+                    code = 400;
+                    msg = ublkd_msg_error("invalid image config (see daemon log)");
+                } else if (ir == -2) {
+                    code = 409;
+                    msg = ublkd_msg_error("writable image is already mounted");
+                } else {
+                    code = 500;
+                    msg = ublkd_msg_error(
+                        "cannot lock writable upper files (see daemon log)");
+                }
                 return;
             }
             UblkDevice *pooled = take_pooled(real, &pool_slot);
@@ -417,6 +564,7 @@ private:
                 pool_hits_++;
             } else {
                 delete real; // no pooled device matched; fall back to a new one
+                pool_rw_lock.reset(); // dev->start() acquires its own RW lock
                 pool_misses_++;
             }
         } else if (!shared && pool_low_ > 0) {
@@ -428,10 +576,19 @@ private:
             UblkDeviceOpts opts;
             opts.image_config_path = areq.config;
             opts.cache_dir = cache_base_;
-            if (dev->start(opts) != 0) {
+            int sr = dev->start(opts);
+            if (sr != 0) {
                 adds_in_flight_.erase(resolved);
-                code = 500;
-                msg = ublkd_msg_error("device failed to start (see daemon log)");
+                if (sr == -3) {
+                    code = 400;
+                    msg = ublkd_msg_error("invalid image config (see daemon log)");
+                } else if (sr == -2) {
+                    code = 409;
+                    msg = ublkd_msg_error("writable image is already mounted");
+                } else {
+                    code = 500;
+                    msg = ublkd_msg_error("device failed to start (see daemon log)");
+                }
                 return;
             }
         }
@@ -455,6 +612,7 @@ private:
         entry.refcount = 1;
         entry.pooled = from_pool;
         entry.pool_slot = pool_slot;
+        entry.rw_lock = std::move(pool_rw_lock);
         if (shared)
             shared_[resolved] = id;
         code = 200;

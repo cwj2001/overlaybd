@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <functional>
 #include <list>
 #include <map>
 #include <string>
@@ -143,6 +144,9 @@ public:
     int compact(IFile *as);
 
     int create_snapshot(const char *new_config_path);
+    int create_snapshot(const char *new_config_path,
+                        const std::string *preloaded_bytes,
+                        const std::function<int()> &before_commit);
 
     // Resize the block device (and optionally the ext4 filesystem).
     // target_size: new block device size in bytes.
@@ -183,3 +187,11 @@ private:
     // serializes the snapshots of the same device
     photon::mutex m_snapshot_mtx;
 };
+
+// Canonicalize an existing or not-yet-created path by resolving the deepest
+// existing ancestor via realpath() and normalizing any remaining components.
+std::string overlaybd_canonicalize_path(const std::string &path);
+
+// Non-blocking bounded regular-file config reader (<= 8 MiB); refuses FIFOs
+// and other non-regular files with EINVAL instead of blocking.
+int overlaybd_read_config_file(const std::string &path, std::string &content);

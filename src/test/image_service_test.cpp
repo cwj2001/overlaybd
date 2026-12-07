@@ -27,6 +27,7 @@
 #include "../version.h"
 #include <photon/net/http/client.h>
 #include <photon/fs/localfs.h>
+#include <photon/fs/forwardfs.h>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -1878,9 +1879,18 @@ public:
     bool fail_write = false;
     bool short_write = false;
     bool fail_truncate = false;
+    bool fail_pread = false;
 
     explicit FailCreateIOFile(photon::fs::IFile *file)
         : photon::fs::ForwardFile_Ownership(file, true) {}
+
+    ssize_t pread(void *buf, size_t count, off_t offset) override {
+        if (fail_pread) {
+            errno = EIO;
+            return -1;
+        }
+        return m_file->pread(buf, count, offset);
+    }
 
     ssize_t write(const void *buf, size_t count) override {
         if (fail_write) {
@@ -1974,8 +1984,880 @@ TEST_F(CreateSnapshotTest, create_file_rw_propagates_io_errors) {
         EXPECT_EQ(saved, EFBIG);
     }
 
+    // recover_sparse_rw_tail must fail with EIO when reading header fails, so
+    // pending-snapshot recovery does not drop .snapshot on I/O errors.
+    {
+        FailCreateIOFile fdata(photon::fs::open_localfile_adaptor(
+            data_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600));
+        ASSERT_EQ(fdata.ftruncate(4096), 0);
+        fdata.fail_pread = true;
+        errno = 0;
+        int r = LSMT::recover_sparse_rw_tail(&fdata);
+        int saved = errno;
+        EXPECT_EQ(r, -1);
+        EXPECT_EQ(saved, EIO);
+    }
+
     ::unlink(data_path.c_str());
     ::unlink(index_path.c_str());
+}
+
+TEST_F(CreateSnapshotTest, empty_upper_chain_and_invalid_errno) {
+    const std::string base = "/tmp/overlaybd/snap_chain_";
+    const std::string data0 = base + "data0.lsmt";
+    const std::string index0 = base + "index0.lsmt";
+    const std::string data1 = base + "data1.lsmt";
+    const std::string index1 = base + "index1.lsmt";
+    const std::string data2 = base + "data2.lsmt";
+    const std::string index2 = base + "index2.lsmt";
+    const std::string cfg_path = base + "cfg.json";
+    const std::string new_cfg = base + "new_cfg.json";
+    const std::string ro_cfg = base + "ro_cfg.json";
+    const std::string upper_only_cfg = base + "upper_only.json";
+    const std::string uo_data = base + "uo_data.lsmt";
+    const std::string uo_index = base + "uo_index.lsmt";
+
+    auto cleanup = [&]() {
+        for (const auto &p : {data0, index0, data1, index1, data2, index2, cfg_path, new_cfg,
+                              ro_cfg, upper_only_cfg, uo_data, uo_index, cfg_path + ".snapshot",
+                              cfg_path + ".snapshot.undo"}) {
+            ::unlink(p.c_str());
+        }
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    // 1. Upper-only device rejects snapshot with EINVAL.
+    write_file(upper_only_cfg, R"({
+        "lowers": [],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_chain_uo_data.lsmt",
+            "index": "/tmp/overlaybd/snap_chain_uo_index.lsmt",
+            "createIfMissing": true,
+            "vsize": 1
+        }
+    })");
+    auto *uo_img = imgservice->create_image_file(upper_only_cfg.c_str(), "");
+    ASSERT_NE(uo_img, nullptr);
+    DEFER(delete uo_img);
+    errno = 0;
+    EXPECT_EQ(uo_img->create_snapshot(new_cfg.c_str()), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    // 2. Empty upper layer snapshot -> write -> chained 2nd snapshot -> reopen RO chain.
+    create_file_rw(data0.c_str(), index0.c_str());
+    write_file(cfg_path, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_chain_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_chain_index0.lsmt"
+        }
+    })");
+    auto *img = imgservice->create_image_file(cfg_path.c_str(), "");
+    ASSERT_NE(img, nullptr);
+
+    // Reject upper aliasing an existing lower with EINVAL.
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_chain_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/opt/overlaybd/baselayers/ext4_64",
+            "index": "/tmp/overlaybd/snap_chain_index1.lsmt",
+            "createIfMissing": true
+        }
+    })");
+    errno = 0;
+    EXPECT_EQ(img->create_snapshot(new_cfg.c_str()), -1);
+    EXPECT_EQ(errno, EINVAL);
+
+    // Snapshot 1 with zero writes to upper0 (empty sealed layer).
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_chain_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_chain_data1.lsmt",
+            "index": "/tmp/overlaybd/snap_chain_index1.lsmt",
+            "createIfMissing": true
+        }
+    })");
+    ASSERT_EQ(img->create_snapshot(new_cfg.c_str()), 0);
+
+    // Write unique block to upper1 and take snapshot 2.
+    const size_t len = 4096;
+    ALIGNED_MEM4K(wbuf, len);
+    memset(wbuf, 0x5a, len);
+    ASSERT_EQ(PWRITEV_SINGLE(img, wbuf, len, 0), (ssize_t)len);
+
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_chain_data0.lsmt"},
+            {"file": "/tmp/overlaybd/snap_chain_data1.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_chain_data2.lsmt",
+            "index": "/tmp/overlaybd/snap_chain_index2.lsmt",
+            "createIfMissing": true
+        }
+    })");
+    ASSERT_EQ(img->create_snapshot(new_cfg.c_str()), 0);
+    delete img;
+
+    // Reopen RO config spanning empty sealed data0 + written sealed data1.
+    write_file(ro_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_chain_data0.lsmt"},
+            {"file": "/tmp/overlaybd/snap_chain_data1.lsmt"}
+        ]
+    })");
+    auto *ro_img = imgservice->create_image_file(ro_cfg.c_str(), "");
+    ASSERT_NE(ro_img, nullptr);
+    DEFER(delete ro_img);
+    ALIGNED_MEM4K(rbuf, len);
+    ASSERT_EQ(PREADV_SINGLE(ro_img, rbuf, len, 0), (ssize_t)len);
+    EXPECT_EQ(memcmp(rbuf, wbuf, len), 0);
+}
+
+TEST_F(CreateSnapshotTest, rejects_alias_and_mismatched_upper_vsize) {
+    const std::string base = "/tmp/overlaybd/snap_alias_";
+    const std::string data0 = base + "data0.lsmt";
+    const std::string index0 = base + "index0.lsmt";
+    const std::string data1 = base + "data1.lsmt";
+    const std::string index1 = base + "index1.lsmt";
+    const std::string sym_data0 = base + "sym_data0.lsmt";
+    const std::string hard_data0 = base + "hard_data0.lsmt";
+    const std::string dangling = base + "dangling.lsmt";
+    const std::string dir_link = base + "dirlink";
+    const std::string moved = base + "moved.lsmt";
+    const std::string bad_append_data = base + "bad_append.data";
+    const std::string bad_append_index = base + "bad_append.index";
+    const std::string bad_hybrid_data = base + "bad_hybrid.data";
+    const std::string bad_hybrid_index = base + "bad_hybrid.index";
+    const std::string nonempty_data = base + "nonempty.data";
+    const std::string nonempty_index = base + "nonempty.index";
+    const std::string lower_target = base + "lower_target.raw";
+    const std::string target_cfg = base + "target_active.json";
+    const std::string cfg_path = base + "active.json";
+    const std::string new_cfg = base + "new.json";
+
+    auto cleanup = [&]() {
+        for (const auto &p :
+             {data0, index0, data1, index1, sym_data0, hard_data0, dangling, dir_link, moved,
+              bad_append_data, bad_append_index, bad_hybrid_data, bad_hybrid_index,
+              nonempty_data, nonempty_index, lower_target, target_cfg, cfg_path, new_cfg,
+              cfg_path + ".snapshot", cfg_path + ".snapshot.undo",
+              target_cfg + ".snapshot", target_cfg + ".snapshot.undo"}) {
+            ::unlink(p.c_str());
+        }
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    create_file_rw(data0.c_str(), index0.c_str());
+    ASSERT_EQ(::symlink(data0.c_str(), sym_data0.c_str()), 0);
+    ASSERT_EQ(::link(data0.c_str(), hard_data0.c_str()), 0);
+    ASSERT_EQ(::symlink("/tmp/overlaybd/nonexistent_target.lsmt", dangling.c_str()), 0);
+    ASSERT_EQ(::symlink("/tmp/overlaybd", dir_link.c_str()), 0);
+
+    auto create_custom_rw = [](const std::string &d, const std::string &idx, uint64_t vsize,
+                               LSMT::RWType rw_type) {
+        auto *fdata = photon::fs::open_localfile_adaptor(d.c_str(), O_RDWR | O_CREAT | O_TRUNC,
+                                                         S_IRWXU);
+        auto *findex = photon::fs::open_localfile_adaptor(idx.c_str(), O_RDWR | O_CREAT | O_TRUNC,
+                                                          S_IRWXU);
+        LSMT::LayerInfo args(fdata, findex);
+        args.rw_type = rw_type;
+        args.virtual_size = vsize;
+        auto *f = LSMT::create_file_rw(args, true);
+        ASSERT_NE(f, nullptr);
+        delete f;
+    };
+    create_custom_rw(bad_append_data, bad_append_index, 128ULL << 20, LSMT::RWType::Append);
+    create_custom_rw(bad_hybrid_data, bad_hybrid_index, 128ULL << 20, LSMT::RWType::Hybrid);
+
+    // Pre-created Append upper of matching size (64 MiB) that already has a written mapping.
+    {
+        auto *fdata = photon::fs::open_localfile_adaptor(nonempty_data.c_str(),
+                                                         O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        auto *findex = photon::fs::open_localfile_adaptor(nonempty_index.c_str(),
+                                                          O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        LSMT::LayerInfo args(fdata, findex);
+        args.rw_type = LSMT::RWType::Append;
+        args.virtual_size = 64ULL << 20;
+        auto *f = LSMT::create_file_rw(args, true);
+        ASSERT_NE(f, nullptr);
+        ALIGNED_MEM4K(dirty, 4096);
+        memset(dirty, 0xee, 4096);
+        ASSERT_EQ(f->pwrite(dirty, 4096, 0), 4096);
+        delete f;
+    }
+
+    write_file(cfg_path, R"({
+        "lowers": [{"file": "/opt/overlaybd/baselayers/ext4_64"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index0.lsmt"
+        }
+    })");
+    auto *img = imgservice->create_image_file(cfg_path.c_str(), "");
+    ASSERT_NE(img, nullptr);
+    DEFER(delete img);
+
+    const size_t len = 4096;
+    ALIGNED_MEM4K(wbuf, len);
+    memset(wbuf, 0x33, len);
+    ASSERT_EQ(PWRITEV_SINGLE(img, wbuf, len, 0), (ssize_t)len);
+
+    auto expect_einval = [&](const std::string &json_cfg) {
+        write_file(new_cfg, json_cfg);
+        errno = 0;
+        EXPECT_EQ(img->create_snapshot(new_cfg.c_str()), -1);
+        EXPECT_EQ(errno, EINVAL);
+        EXPECT_NE(::access((cfg_path + ".snapshot").c_str(), F_OK), 0);
+    };
+
+    // Symlink to old upper data (in-place seal).
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_sym_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt"
+        }
+    })");
+
+    // Hardlink to old upper data (in-place seal).
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_hard_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt"
+        }
+    })");
+
+    // Dangling symlink as new upper data.
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_dangling.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt",
+            "createIfMissing": true
+        }
+    })");
+
+    // Uncreated new upper aliasing move target through symlinked parent directory.
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_moved.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_dirlink/snap_alias_moved.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt",
+            "createIfMissing": true
+        }
+    })");
+
+    // Pre-created Append upper with mismatched virtual size (128 MiB vs 64 MiB).
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_bad_append.data",
+            "index": "/tmp/overlaybd/snap_alias_bad_append.index"
+        }
+    })");
+
+    // Pre-created Hybrid upper with mismatched virtual size (128 MiB vs 64 MiB).
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_bad_hybrid.data",
+            "index": "/tmp/overlaybd/snap_alias_bad_hybrid.index"
+        }
+    })");
+
+    // Pre-created Append upper with existing mappings must be rejected with EINVAL.
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_nonempty.data",
+            "index": "/tmp/overlaybd/snap_alias_nonempty.index"
+        }
+    })");
+
+    // Empty last lower ({}) or missing upper.data/index must be rejected with EINVAL before touching disk.
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_data1.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt",
+            "createIfMissing": true
+        }
+    })");
+    EXPECT_NE(::access(data1.c_str(), F_OK), 0);
+    expect_einval(R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_alias_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt"
+        }
+    })");
+
+    // Running device remains intact and readable after all rejected attempts.
+    ALIGNED_MEM4K(rbuf, len);
+    ASSERT_EQ(PREADV_SINGLE(img, rbuf, len, 0), (ssize_t)len);
+    EXPECT_EQ(memcmp(rbuf, wbuf, len), 0);
+
+    // Alias against lower.targetFile must also be rejected with EINVAL.
+    write_file(lower_target, std::string(4096, '\x11'));
+    create_file_rw(data1.c_str(), index1.c_str());
+    write_file(target_cfg, R"({
+        "lowers": [
+            {
+                "file": "/opt/overlaybd/baselayers/ext4_64",
+                "targetFile": "/tmp/overlaybd/snap_alias_lower_target.raw"
+            }
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_data1.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_index1.lsmt"
+        }
+    })");
+    auto *target_img = imgservice->create_image_file(target_cfg.c_str(), "");
+    ASSERT_NE(target_img, nullptr);
+    DEFER(delete target_img);
+    write_file(new_cfg, R"({
+        "lowers": [
+            {
+                "file": "/opt/overlaybd/baselayers/ext4_64",
+                "targetFile": "/tmp/overlaybd/snap_alias_lower_target.raw"
+            },
+            {"file": "/tmp/overlaybd/snap_alias_data1.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_alias_moved.lsmt",
+            "index": "/tmp/overlaybd/snap_alias_lower_target.raw",
+            "createIfMissing": true
+        }
+    })");
+    errno = 0;
+    EXPECT_EQ(target_img->create_snapshot(new_cfg.c_str()), -1);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_EQ(::access(lower_target.c_str(), F_OK), 0);
+}
+
+TEST_F(CreateSnapshotTest, ro_index_size_limit) {
+    const std::string base = "/tmp/overlaybd/snap_idxlim_";
+    const std::string base_data = base + "base.data";
+    const std::string base_index = base + "base.index";
+    const std::string data_over = base + "over.data";
+    const std::string index_over = base + "over.index";
+    const std::string data_exact = base + "exact.data";
+    const std::string index_exact = base + "exact.index";
+    const std::string data_next = base + "next.data";
+    const std::string index_next = base + "next.index";
+    const std::string cfg_over = base + "over.json";
+    const std::string cfg_exact = base + "exact.json";
+    const std::string new_cfg = base + "new.json";
+
+    auto cleanup = [&]() {
+        for (const auto &p : {base_data, base_index, data_over, index_over, data_exact,
+                              index_exact, data_next, index_next, cfg_over, cfg_exact, new_cfg,
+                              cfg_over + ".snapshot", cfg_exact + ".snapshot"}) {
+            ::unlink(p.c_str());
+        }
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    const uint64_t vsize = 2ULL << 30; // 2 GiB fits > 1,000,001 non-adjacent 512B mappings
+    {
+        auto *fdata = photon::fs::open_localfile_adaptor(base_data.c_str(),
+                                                         O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        auto *findex = photon::fs::open_localfile_adaptor(base_index.c_str(),
+                                                          O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        LSMT::LayerInfo args(fdata, findex);
+        args.virtual_size = vsize;
+        auto *f = LSMT::create_file_rw(args, true);
+        ASSERT_NE(f, nullptr);
+        ASSERT_EQ(f->close_seal(), 0);
+        delete f;
+    }
+
+    auto make_upper_with_entries = [&](const std::string &dpath, const std::string &ipath,
+                                       size_t entry_count) {
+        auto *fdata = photon::fs::open_localfile_adaptor(dpath.c_str(),
+                                                         O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        auto *findex = photon::fs::open_localfile_adaptor(ipath.c_str(),
+                                                          O_RDWR | O_CREAT | O_TRUNC, S_IRWXU);
+        LSMT::LayerInfo args(fdata, findex);
+        args.virtual_size = vsize;
+        auto *f = LSMT::create_file_rw(args, true);
+        ASSERT_NE(f, nullptr);
+        delete f;
+
+        // Write a 4 KiB payload block at data offset 4096 (moffset = 8 in 512B sectors).
+        int dfd = ::open(dpath.c_str(), O_RDWR);
+        ASSERT_GE(dfd, 0);
+        std::vector<char> block(4096, static_cast<char>(0xab));
+        ASSERT_EQ(::pwrite(dfd, block.data(), block.size(), 4096), (ssize_t)block.size());
+        ::close(dfd);
+
+        // Append entry_count non-adjacent 512B mappings pointing to moffset = 8.
+        int ifd = ::open(ipath.c_str(), O_RDWR);
+        ASSERT_GE(ifd, 0);
+        std::vector<LSMT::SegmentMapping> entries(entry_count);
+        for (size_t i = 0; i < entry_count; i++) {
+            entries[i] = LSMT::SegmentMapping(i * 2, 1, 8);
+        }
+        const char *ptr = reinterpret_cast<const char *>(entries.data());
+        size_t total = entries.size() * sizeof(LSMT::SegmentMapping);
+        size_t written = 0;
+        while (written < total) {
+            ssize_t n = ::pwrite(ifd, ptr + written, total - written,
+                                 static_cast<off_t>(4096 + written));
+            ASSERT_GT(n, 0);
+            written += static_cast<size_t>(n);
+        }
+        ::close(ifd);
+    };
+
+    // 1. Over limit (MAX_LSMT_RO_INDEX_SIZE + 1): snapshot rejected with EFBIG, device stays usable.
+    make_upper_with_entries(data_over, index_over, LSMT::MAX_LSMT_RO_INDEX_SIZE + 1);
+    write_file(cfg_over, R"({
+        "lowers": [{"file": "/tmp/overlaybd/snap_idxlim_base.data"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_idxlim_over.data",
+            "index": "/tmp/overlaybd/snap_idxlim_over.index"
+        }
+    })");
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/tmp/overlaybd/snap_idxlim_base.data"},
+            {"file": "/tmp/overlaybd/snap_idxlim_over.data"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_idxlim_next.data",
+            "index": "/tmp/overlaybd/snap_idxlim_next.index",
+            "createIfMissing": true
+        }
+    })");
+    {
+        auto *img = imgservice->create_image_file(cfg_over.c_str(), "");
+        ASSERT_NE(img, nullptr);
+        DEFER(delete img);
+        errno = 0;
+        EXPECT_EQ(img->create_snapshot(new_cfg.c_str()), -1);
+        EXPECT_EQ(errno, EFBIG);
+        EXPECT_NE(::access((cfg_over + ".snapshot").c_str(), F_OK), 0);
+
+        // Original device still reads existing data and accepts new writes.
+        ALIGNED_MEM4K(buf, 4096);
+        ASSERT_EQ(PREADV_SINGLE(img, buf, 512, 0), 512);
+        for (int i = 0; i < 512; i++)
+            EXPECT_EQ(static_cast<unsigned char>(buf[i]), 0xab);
+        memset(buf, 0xcd, 4096);
+        ASSERT_EQ(PWRITEV_SINGLE(img, buf, 4096, 0), 4096);
+        ALIGNED_MEM4K(verify_buf, 4096);
+        ASSERT_EQ(PREADV_SINGLE(img, verify_buf, 4096, 0), 4096);
+        EXPECT_EQ(memcmp(verify_buf, buf, 4096), 0);
+    }
+    ::unlink(data_next.c_str());
+    ::unlink(index_next.c_str());
+
+    // 2. Exact limit (MAX_LSMT_RO_INDEX_SIZE): snapshot succeeds and remounts cleanly.
+    make_upper_with_entries(data_exact, index_exact, LSMT::MAX_LSMT_RO_INDEX_SIZE);
+    write_file(cfg_exact, R"({
+        "lowers": [{"file": "/tmp/overlaybd/snap_idxlim_base.data"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_idxlim_exact.data",
+            "index": "/tmp/overlaybd/snap_idxlim_exact.index"
+        }
+    })");
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/tmp/overlaybd/snap_idxlim_base.data"},
+            {"file": "/tmp/overlaybd/snap_idxlim_exact.data"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_idxlim_next.data",
+            "index": "/tmp/overlaybd/snap_idxlim_next.index",
+            "createIfMissing": true
+        }
+    })");
+    {
+        auto *img = imgservice->create_image_file(cfg_exact.c_str(), "");
+        ASSERT_NE(img, nullptr);
+        ASSERT_EQ(img->create_snapshot(new_cfg.c_str()), 0);
+        delete img;
+    }
+    {
+        auto *reopened = imgservice->create_image_file(cfg_exact.c_str(), "");
+        ASSERT_NE(reopened, nullptr);
+        DEFER(delete reopened);
+        ALIGNED_MEM4K(rbuf, 4096);
+        ASSERT_EQ(PREADV_SINGLE(reopened, rbuf, 512, 0), 512);
+        for (int i = 0; i < 512; i++)
+            EXPECT_EQ(static_cast<unsigned char>(rbuf[i]), 0xab);
+    }
+}
+
+TEST_F(CreateSnapshotTest, close_seal_rejects_lseek_failure) {
+    struct FailSeekFile : public photon::fs::ForwardFile_Ownership {
+        bool fail_seek = false;
+        int write_calls = 0;
+        FailSeekFile(photon::fs::IFile *f) : photon::fs::ForwardFile_Ownership(f, true) {}
+        off_t lseek(off_t offset, int whence) override {
+            if (fail_seek) {
+                errno = EIO;
+                return -1;
+            }
+            return m_file->lseek(offset, whence);
+        }
+        ssize_t write(const void *buf, size_t count) override {
+            if (fail_seek)
+                write_calls++;
+            return m_file->write(buf, count);
+        }
+        ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+            if (fail_seek)
+                write_calls++;
+            return m_file->pwrite(buf, count, offset);
+        }
+    };
+
+    const std::string dpath = "/tmp/overlaybd/snap_lseek_fail.data";
+    const std::string ipath = "/tmp/overlaybd/snap_lseek_fail.index";
+    ::unlink(dpath.c_str());
+    ::unlink(ipath.c_str());
+    DEFER({
+        ::unlink(dpath.c_str());
+        ::unlink(ipath.c_str());
+    });
+    create_file_rw(dpath.c_str(), ipath.c_str());
+    off_t size_before = file_size(dpath);
+
+    auto *raw_data = photon::fs::open_localfile_adaptor(dpath.c_str(), O_RDWR);
+    auto *raw_idx = photon::fs::open_localfile_adaptor(ipath.c_str(), O_RDWR);
+    ASSERT_NE(raw_data, nullptr);
+    ASSERT_NE(raw_idx, nullptr);
+    auto *wrapped = new FailSeekFile(raw_data);
+    auto *rw = LSMT::open_file_rw(wrapped, raw_idx, true);
+    ASSERT_NE(rw, nullptr);
+    DEFER(delete rw);
+
+    wrapped->fail_seek = true;
+    errno = 0;
+    EXPECT_EQ(rw->close_seal(), -1);
+    EXPECT_EQ(errno, EIO);
+    EXPECT_EQ(wrapped->write_calls, 0);
+    EXPECT_EQ(file_size(dpath), size_before);
+}
+
+TEST_F(CreateSnapshotTest, sealed_sparse_not_truncated_by_stale_rw_open) {
+    const std::string base = "/tmp/overlaybd/snap_sparse_seal_";
+    const std::string data0 = base + "data0.lsmt";
+    const std::string index0 = base + "index0.lsmt";
+    const std::string data1 = base + "data1.lsmt";
+    const std::string index1 = base + "index1.lsmt";
+    const std::string active_cfg = base + "active.json";
+    const std::string stale_cfg = base + "stale.json";
+    const std::string new_cfg = base + "new.json";
+    const std::string ro_cfg = base + "ro.json";
+
+    auto cleanup = [&]() {
+        for (const auto &p : {data0, index0, data1, index1, active_cfg, stale_cfg, new_cfg,
+                              ro_cfg, active_cfg + ".snapshot", stale_cfg + ".snapshot"}) {
+            ::unlink(p.c_str());
+        }
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    create_file_rw(data0.c_str(), index0.c_str(), true);
+    const std::string initial_json = R"({
+        "lowers": [{"file": "/opt/overlaybd/baselayers/ext4_64"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_sparse_seal_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_sparse_seal_index0.lsmt"
+        }
+    })";
+    write_file(active_cfg, initial_json);
+    write_file(stale_cfg, initial_json);
+
+    auto *img = imgservice->create_image_file(active_cfg.c_str(), "");
+    ASSERT_NE(img, nullptr);
+    const size_t len = 4096;
+    ALIGNED_MEM4K(wbuf, len);
+    memset(wbuf, 0x77, len);
+    ASSERT_EQ(PWRITEV_SINGLE(img, wbuf, len, 0), (ssize_t)len);
+
+    // In-place seal of sparse data0.
+    write_file(new_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_sparse_seal_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_sparse_seal_data1.lsmt",
+            "index": "/tmp/overlaybd/snap_sparse_seal_index1.lsmt",
+            "createIfMissing": true,
+            "rwType": "sparse"
+        }
+    })");
+    ASSERT_EQ(img->create_snapshot(new_cfg.c_str()), 0);
+    delete img;
+
+    off_t sealed_size = file_size(data0);
+    ASSERT_GT(sealed_size, static_cast<off_t>((64ULL << 20) + 4096));
+
+    // Reopening the sealed sparse file via a stale RW config (no .snapshot journal)
+    // must fail without truncating the sealed trailer.
+    EXPECT_EQ(imgservice->create_image_file(stale_cfg.c_str(), ""), nullptr);
+    EXPECT_EQ(file_size(data0), sealed_size);
+
+    // Sealed sparse lower remains mountable RO and readable.
+    write_file(ro_cfg, R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_sparse_seal_data0.lsmt"}
+        ]
+    })");
+    auto *ro_img = imgservice->create_image_file(ro_cfg.c_str(), "");
+    ASSERT_NE(ro_img, nullptr);
+    DEFER(delete ro_img);
+    ALIGNED_MEM4K(rbuf, len);
+    ASSERT_EQ(PREADV_SINGLE(ro_img, rbuf, len, 0), (ssize_t)len);
+    EXPECT_EQ(memcmp(rbuf, wbuf, len), 0);
+}
+
+TEST_F(CreateSnapshotTest, preloaded_bytes_and_before_commit_abort) {
+    const std::string base = "/tmp/overlaybd/snap_preload_";
+    const std::string data0 = base + "data0.lsmt";
+    const std::string index0 = base + "index0.lsmt";
+    const std::string data1 = base + "data1.lsmt";
+    const std::string index1 = base + "index1.lsmt";
+    const std::string active_cfg = base + "active.json";
+    const std::string req_cfg = base + "req.json";
+
+    auto cleanup = [&]() {
+        for (const auto &p : {data0, index0, data1, index1, active_cfg, req_cfg,
+                              active_cfg + ".snapshot"}) {
+            ::unlink(p.c_str());
+        }
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    create_file_rw(data0.c_str(), index0.c_str());
+    write_file(active_cfg, R"({
+        "lowers": [{"file": "/opt/overlaybd/baselayers/ext4_64"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_preload_data0.lsmt",
+            "index": "/tmp/overlaybd/snap_preload_index0.lsmt"
+        }
+    })");
+    auto *img = imgservice->create_image_file(active_cfg.c_str(), "");
+    ASSERT_NE(img, nullptr);
+    DEFER(delete img);
+
+    const size_t len = 4096;
+    ALIGNED_MEM4K(wbuf, len);
+    memset(wbuf, 0x42, len);
+    ASSERT_EQ(PWRITEV_SINGLE(img, wbuf, len, 0), (ssize_t)len);
+
+    const std::string preloaded_json = R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_preload_data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_preload_data1.lsmt",
+            "index": "/tmp/overlaybd/snap_preload_index1.lsmt",
+            "createIfMissing": true
+        }
+    })";
+    // Overwrite req_cfg on disk with garbage to verify create_snapshot uses preloaded_json.
+    write_file(req_cfg, "{not valid json");
+
+    // 1. before_commit abort prevents sealing and journaling; errno preserved.
+    bool cb_ran = false;
+    errno = 0;
+    EXPECT_EQ(img->create_snapshot(req_cfg.c_str(), &preloaded_json, [&]() {
+        cb_ran = true;
+        EXPECT_EQ(::access(data1.c_str(), F_OK), 0);
+        errno = EBUSY;
+        return -1;
+    }), -1);
+    EXPECT_TRUE(cb_ran);
+    EXPECT_EQ(errno, EBUSY);
+    EXPECT_NE(::access((active_cfg + ".snapshot").c_str(), F_OK), 0);
+
+    // 2. When before_commit succeeds, preloaded_json commits cleanly despite req_cfg garbage.
+    ASSERT_EQ(img->create_snapshot(req_cfg.c_str(), &preloaded_json, []() { return 0; }), 0);
+    ALIGNED_MEM4K(rbuf, len);
+    ASSERT_EQ(PREADV_SINGLE(img, rbuf, len, 0), (ssize_t)len);
+    EXPECT_EQ(memcmp(rbuf, wbuf, len), 0);
+}
+
+TEST_F(CreateSnapshotTest, metadata_error_keeps_journal_and_recovers) {
+    const std::string sub = "/tmp/overlaybd/snap_meta_sub";
+    const std::string sub_real = "/tmp/overlaybd/snap_meta_sub_real";
+    const std::string data0 = sub + "/data0.lsmt";
+    const std::string index0 = sub + "/index0.lsmt";
+    const std::string cfg_path = "/tmp/overlaybd/snap_meta_cfg.json";
+    const std::string snap_journal = cfg_path + ".snapshot";
+    const std::string loop_dir = "/tmp/overlaybd/snap_meta_loop";
+
+    auto cleanup = [&]() {
+        ::unlink(sub.c_str());
+        ::unlink(data0.c_str());
+        ::unlink(index0.c_str());
+        ::unlink((sub_real + "/data0.lsmt").c_str());
+        ::unlink((sub_real + "/index0.lsmt").c_str());
+        ::rmdir(sub.c_str());
+        ::rmdir(sub_real.c_str());
+        ::unlink(cfg_path.c_str());
+        ::unlink(snap_journal.c_str());
+        ::unlink(loop_dir.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    ASSERT_EQ(::mkdir(sub.c_str(), 0755), 0);
+    create_file_rw(data0.c_str(), index0.c_str(), true);
+    const std::string cfg_json = R"({
+        "lowers": [{"file": "/opt/overlaybd/baselayers/ext4_64"}],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_meta_sub/data0.lsmt",
+            "index": "/tmp/overlaybd/snap_meta_sub/index0.lsmt"
+        }
+    })";
+    write_file(cfg_path, cfg_json);
+
+    // Write 64 KiB into the sparse upper and close cleanly.
+    const size_t len = 64 * 1024;
+    ALIGNED_MEM4K(wbuf, len);
+    for (size_t i = 0; i < len; i++)
+        wbuf[i] = static_cast<char>((i * 17 + 3) & 0xff);
+    {
+        auto *img = imgservice->create_image_file(cfg_path.c_str(), "");
+        ASSERT_NE(img, nullptr);
+        ASSERT_EQ(PWRITEV_SINGLE(img, wbuf, len, 0), (ssize_t)len);
+        delete img;
+    }
+
+    // Simulate an uncommitted sparse seal tail + .snapshot journal on disk.
+    const off_t clean_size = file_size(data0);
+    ASSERT_EQ(::truncate(data0.c_str(), clean_size + 4096), 0);
+    const std::string pending_json = R"({
+        "lowers": [
+            {"file": "/opt/overlaybd/baselayers/ext4_64"},
+            {"file": "/tmp/overlaybd/snap_meta_sub/data0.lsmt"}
+        ],
+        "upper": {
+            "data": "/tmp/overlaybd/snap_meta_sub/data1.lsmt",
+            "index": "/tmp/overlaybd/snap_meta_sub/index1.lsmt"
+        }
+    })";
+    write_file(snap_journal, pending_json);
+
+    // 1. Temporarily missing upper (ENOENT, e.g. upper volume not mounted yet)
+    // must fail and keep .snapshot rather than discarding recovery metadata.
+    ASSERT_EQ(::rename(sub.c_str(), sub_real.c_str()), 0);
+    EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
+    EXPECT_EQ(::access(snap_journal.c_str(), F_OK), 0);
+    EXPECT_GT(file_size(sub_real + "/data0.lsmt"), clean_size);
+
+    // 2. Induce ELOOP on open(data0, O_RDWR) (works even when running as root).
+    ASSERT_EQ(::symlink(sub.c_str(), sub.c_str()), 0);
+
+    // Recovery must fail and keep .snapshot rather than treating ELOOP as ENOENT.
+    EXPECT_EQ(imgservice->create_image_file(cfg_path.c_str(), ""), nullptr);
+    EXPECT_EQ(::access(snap_journal.c_str(), F_OK), 0);
+    EXPECT_GT(file_size(sub_real + "/data0.lsmt"), clean_size);
+
+    // Clear the metadata error; next open must recover, trim tail, remove .snapshot,
+    // and preserve previously written data.
+    ASSERT_EQ(::unlink(sub.c_str()), 0);
+    ASSERT_EQ(::rename(sub_real.c_str(), sub.c_str()), 0);
+    {
+        auto *img = imgservice->create_image_file(cfg_path.c_str(), "");
+        ASSERT_NE(img, nullptr);
+        DEFER(delete img);
+        EXPECT_NE(::access(snap_journal.c_str(), F_OK), 0);
+        EXPECT_EQ(file_size(data0), clean_size);
+        ALIGNED_MEM4K(rbuf, len);
+        ASSERT_EQ(PREADV_SINGLE(img, rbuf, len, 0), (ssize_t)len);
+        EXPECT_EQ(memcmp(rbuf, wbuf, len), 0);
+    }
+
+    // 3. probe_path_exists must also fail on metadata errors (ELOOP) instead of
+    // treating .snapshot as absent.
+    ASSERT_EQ(::symlink(loop_dir.c_str(), loop_dir.c_str()), 0);
+    std::string loop_cfg = loop_dir + "/cfg.json";
+    EXPECT_EQ(imgservice->create_image_file(loop_cfg.c_str(), "", &cfg_json), nullptr);
+
+    // 4. open_localfile() candidate fallback parity: ELOOP on preferred lower.file
+    // must fail rather than silently falling through to secondary dir candidate,
+    // whereas ENOENT on lower.file falls through cleanly.
+    const std::string fallback_dir = "/tmp/overlaybd/snap_meta_fallback_dir";
+    const std::string fallback_commit = fallback_dir + "/overlaybd.commit";
+    const std::string fallback_cfg = "/tmp/overlaybd/snap_meta_fallback.json";
+    DEFER({
+        ::unlink(fallback_commit.c_str());
+        ::rmdir(fallback_dir.c_str());
+        ::unlink(fallback_cfg.c_str());
+    });
+    ::unlink(fallback_commit.c_str());
+    ::rmdir(fallback_dir.c_str());
+    ASSERT_EQ(::mkdir(fallback_dir.c_str(), 0755), 0);
+    ASSERT_EQ(::symlink("/opt/overlaybd/baselayers/ext4_64", fallback_commit.c_str()), 0);
+
+    std::string eloop_lower_cfg = std::string(R"({"lowers":[{"file":")") + loop_dir +
+                                  R"(/bad.lsmt","dir":")" + fallback_dir + R"("}]})";
+    write_file(fallback_cfg, eloop_lower_cfg);
+    EXPECT_EQ(imgservice->create_image_file(fallback_cfg.c_str(), ""), nullptr);
+
+    std::string enoent_lower_cfg = std::string(R"({"lowers":[{"file":")") +
+                                   "/tmp/overlaybd/nonexistent_preferred.lsmt" +
+                                   R"(","dir":")" + fallback_dir + R"("}]})";
+    write_file(fallback_cfg, enoent_lower_cfg);
+    {
+        auto *img = imgservice->create_image_file(fallback_cfg.c_str(), "");
+        ASSERT_NE(img, nullptr);
+        delete img;
+    }
 }
 
 int main(int argc, char** argv) {

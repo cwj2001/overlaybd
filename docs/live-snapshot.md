@@ -40,6 +40,20 @@ The response will be in JSON format:
 }
 ```
 
+## Create Snapshot (`overlaybd-ublkd`)
+
+For devices managed by `overlaybd-ublkd`, send a JSON `POST /v1/snapshot` request over the daemon's Unix domain socket:
+
+```bash
+curl --unix-socket /var/run/overlaybd-ublk/ublkd.sock \
+  -X POST http://localhost/v1/snapshot \
+  -d '{"dev_id": 0, "config": "/path/to/new_config.json"}'
+```
+
+`overlaybd-ublkd` returns `{"ok":true}` on HTTP `200`, or `{"ok":false,"error":"..."}` on error (`400` invalid config / read-only / upper-only device, `404` unknown `dev_id`, `409` shared / busy / existing target conflict, `500` internal error).
+
+`overlaybd-ublkd` pauses new CQE reaping and drains in-flight block I/O to zero on the device's queue thread before calling `ImageFile::create_snapshot()`. Only exclusive writable devices may be snapshotted; if a filesystem is mounted on `/dev/ublkbN`, the caller is still responsible for freezing/flushing the filesystem first.
+
 ## New Config Format
 
 The new config file should include the current upper layer as the last lower layer:
@@ -69,14 +83,16 @@ The first N entries must match the old lowers exactly. The old upper's `upper.in
 
 ## Failure Semantics and Crash Recovery
 
-Updating the config is the commit point. A failure before it returns -1, removes the transaction files and leaves the layers untouched, so the request can be retried right away; after it, only in-memory operations remain. A request that describes the stack already committed returns success, and the caller's config file is left as is.
+Updating the config is the commit point. A failure before it returns -1, removes the transaction files and leaves the layers untouched, so the request can be retried right away. After the commit point, the layer stack is updated in memory; under `overlaybd-ublkd`, lock handoff also downgrades the sealed upper lock to a shared lower lock (retaining write protection until device teardown if downgrade fails). A request that describes the stack already committed returns success, and the caller's config file is left as is.
 
 Two transaction files live next to the config: `.snapshot` holds the new config bytes, so its presence means the snapshot is uncommitted; `.snapshot.undo` holds the move target and exists only for a move. If the snapshot is uncommitted, the sealed layer is moved back as `.undo` records and both files are cleaned up; if it is committed, only a stale `.undo` is removed. Recovery covers process crashes only; a host power loss is out of scope.
 
-A failed seal needs no rollback: it only appends, leaving an unreachable index and trailer at the end of the data file, and since the header is untouched the device still opens after a restart. Sparse writable layers are the exception: their mappings are rebuilt by scanning the data file, so the file is truncated to `virtual_size` when opened.
+A failed seal needs no rollback: it only appends, leaving an unreachable index and trailer at the end of the data file, and since the header is untouched the device still opens after a restart. Sparse writable layers are the exception: their mappings are rebuilt by scanning the data file, so uncommitted trailing bytes are truncated to `virtual_size + HeaderTrailer::SPACE` (keeping the 4 KiB header) during pending-snapshot recovery (normal RW opens refuse to truncate a sealed or dirty sparse layer).
 
 ## Limitations
 
 - Snapshots are not supported with a warpfile upper layer (`upper.target`).
-- With a hybrid or sparse upper, writes do not take the snapshot's write lock, so the caller must pause writes while a snapshot runs.
+- On TCMU with a hybrid or sparse upper, writes do not take the snapshot's write lock, so the caller must pause writes while a snapshot runs. On `overlaybd-ublkd` (`POST /v1/snapshot`), block I/O is drained automatically on the queue thread before restacking.
 - Snapshots on one device are serialized; a running snapshot holds the device's write path.
+- Operational preconditions: publish or mount a moved snapshot target only after the snapshot request returns success; do not replace upper layer paths concurrently while a mount or snapshot is in flight; and do not reuse a stale Append/Hybrid RW config after an in-place seal.
+- Cross-process ublk RW/RO lock exclusion relies on `flock(2)` and a shared `--cache-dir` across `overlaybd-ublk` / `overlaybd-ublkd` instances.

@@ -37,7 +37,7 @@ struct UblkdDeviceInfo {
     std::string dev_path; // /dev/ublkbN
     std::string config;
     bool writable = false;
-    std::string state; // "running" / "resizing" / "stopping"
+    std::string state; // "running" / "resizing" / "snapshotting" / "stopping"
     std::string mode;  // "exclusive" / "shared"
     int refcount = 0;  // shared devices only (0 for exclusive)
 };
@@ -67,6 +67,15 @@ struct UblkdResizeRequest {
 // parse POST /v1/resize body; 0 = ok, -1 = malformed
 int ublkd_parse_resize(const std::string &body, UblkdResizeRequest &req,
                        std::string &err);
+
+struct UblkdSnapshotRequest {
+    int dev_id = -1;
+    std::string config; // path to the new image config describing the restacked layers
+};
+
+// parse POST /v1/snapshot body; 0 = ok, -1 = malformed
+int ublkd_parse_snapshot(const std::string &body, UblkdSnapshotRequest &req,
+                         std::string &err);
 
 // response builders (single-line JSON)
 std::string ublkd_msg_ok();                                       // {"ok":true}
