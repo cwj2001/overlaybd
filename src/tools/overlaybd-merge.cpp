@@ -122,39 +122,69 @@ int main(int argc, char **argv) {
         delete imgfile;
         delete imgservice;
     });
-    rst = open_localfile_adaptor(output.c_str(), O_CREAT|O_TRUNC|O_RDWR, 0644);
-    if (rst == nullptr){
+    photon::fs::IFile *local_file = open_localfile_adaptor(output.c_str(), O_CREAT|O_TRUNC|O_RDWR, 0644);
+    if (local_file == nullptr){
         fprintf(stderr, "failed to create output file\n");
-        exit(-1);
+        return -1;
     }
-    DEFER(delete rst);
+    rst = local_file;
+    photon::fs::IFile *zfile_builder = nullptr;
+    ZFile::CompressOptions opt;
+    opt.verify = 1;
+    ZFile::CompressArgs zfile_args(opt);
+    DEFER({
+        delete zfile_builder;
+        delete upload_builder;
+        delete local_file;
+    });
 
     if (zfile) {
-        ZFile::CompressOptions opt;
-        opt.verify = 1;
-        ZFile::CompressArgs zfile_args(opt);
         if (!upload_url.empty()) {
             LOG_INFO("enable upload. URL: `, upload_bs: `, tls_key_path: `, tls_cert_path: `", upload_url, upload_bs, tls_key_path, tls_cert_path);
             upload_builder = create_uploader(&zfile_args, rst, upload_url, cred_file_path, 2, upload_bs, tls_key_path, tls_cert_path);
+            if (upload_builder == nullptr) {
+                return -1;
+            }
             rst = upload_builder;
         }
-        rst = ZFile::new_zfile_builder(rst, &zfile_args, false);
-        if (rst == nullptr) {
+        zfile_builder = ZFile::new_zfile_builder(rst, &zfile_args, false);
+        if (zfile_builder == nullptr) {
             fprintf(stderr, "failed to create zfile\n");
-            exit(-1);
+            return -1;
         }
+        rst = zfile_builder;
     }
     if (((ImageFile*)imgfile)->compact(rst)!=0){
         fprintf(stderr, "failed to compact\n");
-        exit(-1);
+        return -1;
     }
-    rst->close();
+    if (rst->close() < 0) {
+        fprintf(stderr, "failed to close output file\n");
+        return -1;
+    }
+    delete zfile_builder;
+    zfile_builder = nullptr;
     string digest = "";
-    if (upload_builder != nullptr && registry_uploader_fini(upload_builder, digest) != 0){
-        fprintf(stderr, "failed to upload\n");
-        exit(-1);
-    };
-    fprintf(stderr, "%s\n", digest.c_str());
+    if (upload_builder != nullptr) {
+        if (local_file->fsync() < 0) {
+            fprintf(stderr, "failed to sync output file before upload finalize\n");
+            return -1;
+        }
+        if (registry_uploader_fini(upload_builder, digest) != 0) {
+            fprintf(stderr, "failed to upload\n");
+            return -1;
+        }
+    }
     delete upload_builder;
+    upload_builder = nullptr;
+    if (rst != local_file && local_file->close() < 0) {
+        fprintf(stderr, "failed to close local output file\n");
+        if (!digest.empty()) {
+            fprintf(stderr, "remote blob '%s' was uploaded before local close failed\n",
+                    digest.c_str());
+        }
+        return -1;
+    }
+    fprintf(stderr, "%s\n", digest.c_str());
     return 0;
 }

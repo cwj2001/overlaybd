@@ -22,6 +22,7 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
          | -> Index ( vector<SegmentMap> )
 
 */
+#include <dirent.h>
 #include "lsmt-filetest.h"
 #include "photon/fs/localfs.h"
 #include <photon/fs/forwardfs.h>
@@ -31,6 +32,10 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
 #include <photon/photon.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <limits.h>
 #include <unistd.h>
 #include <string.h>
 
@@ -2079,6 +2084,797 @@ TEST_F(WarpFileTest, commit_with_uuid) {
     LOG_INFO("uuid after commit is `", uu);
     EXPECT_FALSE(uu_commit.is_null());
     EXPECT_EQ(uu, uu_commit);
+}
+
+namespace {
+class LsmtCommitFaultFile : public photon::fs::ForwardFile_Ownership {
+public:
+    int fail_write_on_call = 0;
+    bool fail_next_pwrite = false;
+    bool return_error_instead_of_short = false;
+    int inject_errno = ENOSPC;
+    int write_calls = 0;
+
+    explicit LsmtCommitFaultFile(IFile *f) : photon::fs::ForwardFile_Ownership(f, true) {}
+
+    ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        if (fail_next_pwrite) {
+            fail_next_pwrite = false;
+            errno = inject_errno;
+            return -1;
+        }
+        return m_file->pwrite(buf, count, offset);
+    }
+
+    ssize_t write(const void *buf, size_t count) override {
+        ++write_calls;
+        if (fail_write_on_call > 0 && write_calls == fail_write_on_call) {
+            if (return_error_instead_of_short) {
+                errno = inject_errno;
+                return -1;
+            }
+            return m_file->write(buf, count > 1 ? count / 2 : 0);
+        }
+        return m_file->write(buf, count);
+    }
+};
+
+struct CliRunResult {
+    int wait_status = 0;
+    bool timed_out = false;
+    std::string output;
+};
+
+static CliRunResult run_commit_cli(const std::string &bin, const std::vector<std::string> &args,
+                                   rlim_t fsize_limit = RLIM_INFINITY, int timeout_ms = 15000,
+                                   mode_t child_umask = static_cast<mode_t>(-1)) {
+    CliRunResult res;
+    int pipefd[2] = {-1, -1};
+    if (::pipe(pipefd) != 0)
+        return res;
+    std::vector<char *> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char *>(bin.c_str()));
+    for (const auto &a : args)
+        argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[1]);
+        if (child_umask != static_cast<mode_t>(-1))
+            ::umask(child_umask);
+        if (fsize_limit != RLIM_INFINITY) {
+            ::signal(SIGXFSZ, SIG_IGN);
+            struct rlimit rl = {fsize_limit, fsize_limit};
+            if (::setrlimit(RLIMIT_FSIZE, &rl) != 0)
+                ::_exit(126);
+        }
+        ::execv(bin.c_str(), argv.data());
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    if (pid > 0) {
+        int fl = ::fcntl(pipefd[0], F_GETFL, 0);
+        if (fl >= 0)
+            ::fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+        auto drain = [&]() {
+            char buf[512];
+            for (;;) {
+                ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+                if (n > 0)
+                    res.output.append(buf, static_cast<size_t>(n));
+                else
+                    break;
+            }
+        };
+        int waited_ms = 0;
+        for (;;) {
+            drain();
+            pid_t wr = ::waitpid(pid, &res.wait_status, WNOHANG);
+            if (wr == pid)
+                break;
+            if (wr < 0)
+                break;
+            if (waited_ms >= timeout_ms) {
+                res.timed_out = true;
+                ::kill(pid, SIGKILL);
+                ::waitpid(pid, &res.wait_status, 0);
+                break;
+            }
+            ::usleep(10000);
+            waited_ms += 10;
+        }
+        drain();
+    }
+    ::close(pipefd[0]);
+    return res;
+}
+
+static void expect_cli_failed_cleanly(const CliRunResult &r, const char *label) {
+    EXPECT_FALSE(r.timed_out) << label << " timed out: " << r.output;
+    EXPECT_TRUE(WIFEXITED(r.wait_status)) << label << ": " << r.output;
+    if (WIFEXITED(r.wait_status)) {
+        int code = WEXITSTATUS(r.wait_status);
+        EXPECT_NE(code, 0) << label << ": " << r.output;
+        EXPECT_NE(code, 126) << label << " setrlimit failed: " << r.output;
+        EXPECT_NE(code, 127) << label << " execv failed: " << r.output;
+    }
+    EXPECT_EQ(r.output.find("SUCCESSFULLY"), std::string::npos) << label << ": " << r.output;
+}
+
+static std::string find_commit_cli_binary() {
+    char exe[PATH_MAX] = {};
+    ssize_t len = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len <= 0)
+        return "";
+    std::string path(exe, static_cast<size_t>(len));
+    auto slash = path.find_last_of('/');
+    if (slash == std::string::npos)
+        return "";
+    std::string candidate = path.substr(0, slash + 1) + "overlaybd-commit";
+    return (::access(candidate.c_str(), X_OK) == 0) ? candidate : "";
+}
+} // namespace
+
+TEST(LsmtCommitTest, RegularAndWarpShortWritesAndEmptyCommit) {
+    const char *env_tmp = getenv("TMPDIR");
+    const std::string dir = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+    auto lfs = new_localfs_adaptor(dir.c_str());
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string reg_d = "lsmt_commit_reg_" + tag + ".data";
+    const std::string reg_i = "lsmt_commit_reg_" + tag + ".index";
+    const std::string wf_m = "lsmt_commit_wf_" + tag + ".meta";
+    const std::string wf_i = "lsmt_commit_wf_" + tag + ".index";
+    const std::string out_c = "lsmt_commit_out_" + tag + ".commit";
+    auto cleanup = [&]() {
+        for (const auto &n : {reg_d, reg_i, wf_m, wf_i, out_c})
+            lfs->unlink(n.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    // 1. Regular layer: empty commit, failed growing write preserves vsize,
+    //    short writes (#1 header, #2 payload, #3 index, #4 trailer), ENOSPC
+    //    errors, invalid args, grown vsize, and reopen verification.
+    {
+        auto raw_fd = lfs->open(reg_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto raw_fi = lfs->open(reg_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(raw_fd, nullptr);
+        ASSERT_NE(raw_fi, nullptr);
+        auto fault_fi = new LsmtCommitFaultFile(raw_fi);
+        LayerInfo args(raw_fd, fault_fi);
+        args.virtual_size = 4UL << 20;
+        auto rw = create_file_rw(args, true);
+        ASSERT_NE(rw, nullptr);
+        DEFER(delete rw);
+
+        // Failed growing append (index log write error) must NOT inflate m_vsize
+        // published by a subsequent commit().
+        {
+            char block_fail[ALIGNMENT4K];
+            memset(block_fail, 'F', sizeof(block_fail));
+            fault_fi->fail_next_pwrite = true;
+            fault_fi->inject_errno = ENOSPC;
+            EXPECT_EQ(rw->pwrite(block_fail, ALIGNMENT4K, 6UL << 20), -1);
+            EXPECT_FALSE(fault_fi->fail_next_pwrite);
+
+            auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(out_f, nullptr);
+            DEFER(delete out_f);
+            CommitArgs cargs(out_f);
+            ASSERT_EQ(rw->commit(cargs), 0);
+        }
+        {
+            auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+            ASSERT_NE(ro_f, nullptr);
+            auto ro = open_file_ro(ro_f, true);
+            ASSERT_NE(ro, nullptr);
+            DEFER(delete ro);
+            struct stat st = {};
+            ASSERT_EQ(ro->fstat(&st), 0);
+            EXPECT_EQ(static_cast<uint64_t>(st.st_size), 4UL << 20);
+        }
+
+        // Write past initial virtual_size to grow in-memory m_vsize.
+        char block[ALIGNMENT4K];
+        memset(block, 'R', sizeof(block));
+        ASSERT_EQ(rw->pwrite(block, ALIGNMENT4K, 4UL << 20), ALIGNMENT4K);
+
+        // Null destination file and null user_tag with non-zero len -> EINVAL.
+        {
+            CommitArgs null_dest(nullptr);
+            errno = 0;
+            EXPECT_EQ(rw->commit(null_dest), -1);
+            EXPECT_EQ(errno, EINVAL);
+
+            HeaderTrailer ht;
+            errno = 0;
+            EXPECT_EQ(ht.set_tag(nullptr, 4), -1);
+            EXPECT_EQ(errno, EINVAL);
+        }
+
+        // write #1 = header, #2 = payload, #3 = compacted index, #4 = trailer
+        for (int fail_call : {1, 2, 3, 4}) {
+            auto raw_out = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out, nullptr);
+            LsmtCommitFaultFile fault_out(raw_out);
+            fault_out.fail_write_on_call = fail_call;
+            CommitArgs cargs(&fault_out);
+            errno = 0;
+            EXPECT_EQ(rw->commit(cargs), -1) << "short fail_call=" << fail_call;
+            EXPECT_EQ(errno, EIO) << "short fail_call=" << fail_call;
+            EXPECT_EQ(fault_out.write_calls, fail_call) << "short fail_call=" << fail_call;
+
+            auto raw_out2 = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out2, nullptr);
+            LsmtCommitFaultFile err_out(raw_out2);
+            err_out.fail_write_on_call = fail_call;
+            err_out.return_error_instead_of_short = true;
+            err_out.inject_errno = ENOSPC;
+            CommitArgs cargs2(&err_out);
+            errno = 0;
+            EXPECT_EQ(rw->commit(cargs2), -1) << "enospc fail_call=" << fail_call;
+            EXPECT_EQ(errno, ENOSPC) << "enospc fail_call=" << fail_call;
+        }
+
+        // Normal commit succeeds and preserves grown virtual_size + payload.
+        {
+            auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(out_f, nullptr);
+            DEFER(delete out_f);
+            CommitArgs cargs(out_f);
+            ASSERT_EQ(rw->commit(cargs), 0);
+        }
+        {
+            auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+            ASSERT_NE(ro_f, nullptr);
+            auto ro = open_file_ro(ro_f, true);
+            ASSERT_NE(ro, nullptr);
+            DEFER(delete ro);
+            struct stat st = {};
+            ASSERT_EQ(ro->fstat(&st), 0);
+            EXPECT_EQ(static_cast<uint64_t>(st.st_size), (4UL << 20) + ALIGNMENT4K);
+            char rbuf[ALIGNMENT4K] = {};
+            ASSERT_EQ(ro->pread(rbuf, ALIGNMENT4K, 4UL << 20), ALIGNMENT4K);
+            EXPECT_EQ(memcmp(rbuf, block, ALIGNMENT4K), 0);
+        }
+
+        // Corrupt trailer on sealed RO file must fail commit() cleanly instead of
+        // dereferencing nullptr from verify_ht().
+        ASSERT_EQ(rw->close_seal(), 0);
+        auto ro_f = lfs->open(reg_d.c_str(), O_RDWR);
+        ASSERT_NE(ro_f, nullptr);
+        auto ro = open_file_ro(ro_f, true);
+        ASSERT_NE(ro, nullptr);
+        DEFER(delete ro);
+        struct stat st_sealed = {};
+        ASSERT_EQ(ro_f->fstat(&st_sealed), 0);
+        char zeros[ALIGNMENT4K] = {};
+        ASSERT_EQ(ro_f->pwrite(zeros, ALIGNMENT4K, st_sealed.st_size - ALIGNMENT4K), ALIGNMENT4K);
+        auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(out_f, nullptr);
+        DEFER(delete out_f);
+        CommitArgs cargs(out_f);
+        EXPECT_EQ(static_cast<IFileRW *>(ro)->commit(cargs), -1);
+    }
+
+    // 2. WarpFile: empty commit, short writes (#1..#4), ENOSPC errors, and
+    //    reopen verification.
+    {
+        auto fmeta = lfs->open(wf_m.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto findex = lfs->open(wf_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(fmeta, nullptr);
+        ASSERT_NE(findex, nullptr);
+        WarpFileArgs wargs(findex, fmeta, nullptr);
+        wargs.virtual_size = 4UL << 20;
+        auto wf = create_warpfile(wargs, true);
+        ASSERT_NE(wf, nullptr);
+        DEFER(delete wf);
+
+        {
+            auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(out_f, nullptr);
+            DEFER(delete out_f);
+            CommitArgs cargs(out_f);
+            ASSERT_EQ(wf->commit(cargs), 0);
+        }
+
+        char block[ALIGNMENT4K];
+        memset(block, 'W', sizeof(block));
+        ASSERT_EQ(wf->pwrite(block, ALIGNMENT4K, 0), ALIGNMENT4K);
+
+        // write #1 = header, #2 = payload, #3 = index, #4 = trailer
+        for (int fail_call : {1, 2, 3, 4}) {
+            auto raw_out = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out, nullptr);
+            LsmtCommitFaultFile fault_out(raw_out);
+            fault_out.fail_write_on_call = fail_call;
+            CommitArgs cargs(&fault_out);
+            errno = 0;
+            EXPECT_EQ(wf->commit(cargs), -1) << "warp short fail_call=" << fail_call;
+            EXPECT_EQ(errno, EIO) << "warp short fail_call=" << fail_call;
+            EXPECT_EQ(fault_out.write_calls, fail_call) << "warp short fail_call=" << fail_call;
+
+            auto raw_out2 = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(raw_out2, nullptr);
+            LsmtCommitFaultFile err_out(raw_out2);
+            err_out.fail_write_on_call = fail_call;
+            err_out.return_error_instead_of_short = true;
+            err_out.inject_errno = ENOSPC;
+            CommitArgs cargs2(&err_out);
+            errno = 0;
+            EXPECT_EQ(wf->commit(cargs2), -1) << "warp enospc fail_call=" << fail_call;
+            EXPECT_EQ(errno, ENOSPC) << "warp enospc fail_call=" << fail_call;
+        }
+
+        // WarpFile commit() forwards user_tag (rejecting oversized tag with ENOBUFS)
+        // and preserves valid user_tag in the committed header/trailer.
+        {
+            std::string too_long(HeaderTrailer::TAG_SIZE + 1, 'X');
+            auto out_bad = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(out_bad, nullptr);
+            DEFER(delete out_bad);
+            CommitArgs bad_cargs(out_bad);
+            bad_cargs.user_tag = const_cast<char *>(too_long.c_str());
+            errno = 0;
+            EXPECT_EQ(wf->commit(bad_cargs), -1);
+            EXPECT_EQ(errno, ENOBUFS);
+        }
+
+        const char wf_tag[] = "warp-commit-tag";
+        {
+            auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_NE(out_f, nullptr);
+            DEFER(delete out_f);
+            CommitArgs cargs(out_f);
+            cargs.user_tag = const_cast<char *>(wf_tag);
+            ASSERT_EQ(wf->commit(cargs), 0);
+        }
+        {
+            auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+            ASSERT_NE(ro_f, nullptr);
+            DEFER(delete ro_f);
+            ALIGNED_MEM4K(hdr_buf, HeaderTrailer::SPACE);
+            ASSERT_EQ(ro_f->pread(hdr_buf, HeaderTrailer::SPACE, 0),
+                      static_cast<ssize_t>(HeaderTrailer::SPACE));
+            auto *hdr = reinterpret_cast<const HeaderTrailer *>(hdr_buf);
+            EXPECT_EQ(std::string(hdr->user_tag, strlen(wf_tag)), std::string(wf_tag));
+
+            auto ro = open_warpfile_ro(ro_f, ro_f, false);
+            ASSERT_NE(ro, nullptr);
+            DEFER(delete ro);
+            char rbuf[ALIGNMENT4K] = {};
+            ASSERT_EQ(ro->pread(rbuf, ALIGNMENT4K, 0), ALIGNMENT4K);
+            EXPECT_EQ(memcmp(rbuf, block, ALIGNMENT4K), 0);
+        }
+    }
+}
+
+TEST(LsmtCommitTest, IndexLimitEnforced) {
+    const char *env_tmp = getenv("TMPDIR");
+    const std::string dir = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+    auto lfs = new_localfs_adaptor(dir.c_str());
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string src_d = "lsmt_limit_src_" + tag + ".data";
+    const std::string src_i = "lsmt_limit_src_" + tag + ".index";
+    const std::string out_c = "lsmt_limit_out_" + tag + ".commit";
+    auto cleanup = [&]() {
+        for (const auto &n : {src_d, src_i, out_c})
+            lfs->unlink(n.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    auto fd = lfs->open(src_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    auto fi = lfs->open(src_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    ASSERT_NE(fd, nullptr);
+    ASSERT_NE(fi, nullptr);
+    LayerInfo args(fd, fi);
+    args.virtual_size = 4UL << 20;
+    auto rw = create_file_rw(args, true);
+    ASSERT_NE(rw, nullptr);
+    DEFER(delete rw);
+
+    constexpr size_t N = ALIGNMENT4K / sizeof(SegmentMapping);
+    constexpr size_t MAX_COMPACT = (static_cast<size_t>(MAX_LSMT_RO_INDEX_SIZE) / N) * N;
+
+    // Regular compact(): 999,937 entries would pad to 1,000,192 > MAX_LSMT_RO_INDEX_SIZE.
+    {
+        std::vector<SegmentMapping> raw(MAX_COMPACT + 1);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = SegmentMapping(i * 2, 1, HeaderTrailer::SPACE / ALIGNMENT, 0);
+            raw[i].zeroed = 1;
+        }
+        auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(out_f, nullptr);
+        DEFER(delete out_f);
+        vector<IFile *> files = {fd};
+        CommitArgs cargs(out_f);
+        CompactOptions opts(&files, raw.data(), raw.size(), 4UL << 20, &cargs);
+        atomic_uint64_t count(0);
+        errno = 0;
+        EXPECT_EQ(compact(opts, count), -1);
+        EXPECT_EQ(errno, EFBIG);
+    }
+
+    // LSMTWarpFile::compact(): 1,000,001 entries > MAX_LSMT_RO_INDEX_SIZE -> EFBIG.
+    {
+        std::vector<SegmentMapping> raw(static_cast<size_t>(MAX_LSMT_RO_INDEX_SIZE) + 1);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            raw[i] = SegmentMapping(i * 2, 1, i * 2, (uint8_t)SegmentType::remoteData);
+            raw[i].zeroed = 0;
+        }
+        auto out_f = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(out_f, nullptr);
+        DEFER(delete out_f);
+        vector<IFile *> files = {fd, fd};
+        CommitArgs cargs(out_f);
+        CompactOptions opts(&files, raw.data(), raw.size(), 4UL << 20, &cargs);
+        LSMTWarpFile wf;
+        size_t nindex = 0;
+        errno = 0;
+        EXPECT_EQ(wf.compact(opts, HeaderTrailer::SPACE, nindex), -1);
+        EXPECT_EQ(errno, EFBIG);
+    }
+}
+
+TEST(LsmtCommitTest, OverlaybdCommitCliShortWritesAndSuccess) {
+    const std::string bin = find_commit_cli_binary();
+    if (bin.empty()) {
+        GTEST_SKIP() << "overlaybd-commit binary not built alongside lsmt_test";
+    }
+    const char *env_tmp = getenv("TMPDIR");
+    const std::string dir = (env_tmp && env_tmp[0] != '\0') ? env_tmp : "/tmp";
+    auto lfs = new_localfs_adaptor(dir.c_str());
+    ASSERT_NE(lfs, nullptr);
+    DEFER(delete lfs);
+
+    const std::string tag = std::to_string(::getpid());
+    const std::string reg_d = "cli_reg_" + tag + ".data";
+    const std::string reg_i = "cli_reg_" + tag + ".index";
+    const std::string wf_m = "cli_wf_" + tag + ".meta";
+    const std::string wf_i = "cli_wf_" + tag + ".index";
+    const std::string bad_d = "cli_bad_" + tag + ".data";
+    const std::string out_c = "cli_out_" + tag + ".commit";
+    auto full = [&](const std::string &name) { return dir + "/" + name; };
+    auto cleanup = [&]() {
+        for (const auto &n : {reg_d, reg_i, wf_m, wf_i, bad_d, out_c})
+            lfs->unlink(n.c_str());
+    };
+    cleanup();
+    DEFER(cleanup());
+
+    constexpr size_t PAYLOAD = 16 * ALIGNMENT4K; // 64 KiB incompressible payload
+    std::vector<char> reg_payload(PAYLOAD);
+    uint32_t x = 0x12345678u;
+    for (size_t i = 0; i < PAYLOAD; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        reg_payload[i] = static_cast<char>(x & 0xff);
+    }
+    std::vector<char> wf_payload(PAYLOAD, 'Q');
+
+    {
+        auto fd = lfs->open(reg_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto fi = lfs->open(reg_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(fd, nullptr);
+        ASSERT_NE(fi, nullptr);
+        LayerInfo args(fd, fi);
+        args.virtual_size = 4UL << 20;
+        auto rw = create_file_rw(args, true);
+        ASSERT_NE(rw, nullptr);
+        ASSERT_EQ(rw->pwrite(reg_payload.data(), PAYLOAD, 0), static_cast<ssize_t>(PAYLOAD));
+        delete rw;
+    }
+    {
+        auto fm = lfs->open(wf_m.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        auto fi = lfs->open(wf_i.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(fm, nullptr);
+        ASSERT_NE(fi, nullptr);
+        WarpFileArgs wargs(fi, fm, nullptr);
+        wargs.virtual_size = 4UL << 20;
+        auto wf = create_warpfile(wargs, true);
+        ASSERT_NE(wf, nullptr);
+        ASSERT_EQ(wf->pwrite(wf_payload.data(), PAYLOAD, 0), static_cast<ssize_t>(PAYLOAD));
+        delete wf;
+    }
+
+    // 1. Regular layer: short write in payload, index, and trailer via RLIMIT_FSIZE.
+    const std::vector<std::pair<const char *, rlim_t>> reg_cases = {
+        {"payload", HeaderTrailer::SPACE + 2048},
+        {"index", HeaderTrailer::SPACE + PAYLOAD + 2048},
+        {"trailer", HeaderTrailer::SPACE + PAYLOAD + ALIGNMENT4K + 2048},
+    };
+    for (const auto &tc : reg_cases) {
+        lfs->unlink(out_c.c_str());
+        auto r = run_commit_cli(bin, {full(reg_d), full(reg_i), full(out_c)}, tc.second);
+        expect_cli_failed_cleanly(r, tc.first);
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0) << tc.first << " left partial output";
+    }
+    // Regular layer success -> reopen and verify payload.
+    {
+        lfs->unlink(out_c.c_str());
+        auto r = run_commit_cli(bin, {full(reg_d), full(reg_i), full(out_c)});
+        ASSERT_FALSE(r.timed_out) << r.output;
+        ASSERT_TRUE(WIFEXITED(r.wait_status)) << r.output;
+        ASSERT_EQ(WEXITSTATUS(r.wait_status), 0) << r.output;
+        EXPECT_NE(r.output.find("SUCCESSFULLY"), std::string::npos) << r.output;
+        auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+        ASSERT_NE(ro_f, nullptr);
+        auto ro = open_file_ro(ro_f, true);
+        ASSERT_NE(ro, nullptr);
+        DEFER(delete ro);
+        std::vector<char> rbuf(PAYLOAD, 0);
+        ASSERT_EQ(ro->pread(rbuf.data(), PAYLOAD, 0), static_cast<ssize_t>(PAYLOAD));
+        EXPECT_EQ(rbuf, reg_payload);
+    }
+
+    // 2. WarpFile (--turboOCI): short write in payload, index (16B -> 8B), and trailer.
+    const std::vector<std::pair<const char *, rlim_t>> wf_cases = {
+        {"warp-payload", HeaderTrailer::SPACE + 2048},
+        {"warp-index", HeaderTrailer::SPACE + PAYLOAD + 8},
+        {"warp-trailer", HeaderTrailer::SPACE + PAYLOAD + sizeof(SegmentMapping) + 2048},
+    };
+    for (const auto &tc : wf_cases) {
+        lfs->unlink(out_c.c_str());
+        auto r = run_commit_cli(bin, {"--turboOCI", full(wf_m), full(wf_i), full(out_c)},
+                                tc.second);
+        expect_cli_failed_cleanly(r, tc.first);
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0) << tc.first << " left partial output";
+    }
+    // WarpFile success -> reopen and verify fsmeta payload.
+    {
+        lfs->unlink(out_c.c_str());
+        auto r = run_commit_cli(bin, {"--turboOCI", full(wf_m), full(wf_i), full(out_c)});
+        ASSERT_FALSE(r.timed_out) << r.output;
+        ASSERT_TRUE(WIFEXITED(r.wait_status)) << r.output;
+        ASSERT_EQ(WEXITSTATUS(r.wait_status), 0) << r.output;
+        EXPECT_NE(r.output.find("SUCCESSFULLY"), std::string::npos) << r.output;
+        auto ro_f = lfs->open(out_c.c_str(), O_RDONLY);
+        ASSERT_NE(ro_f, nullptr);
+        DEFER(delete ro_f);
+        auto ro = open_warpfile_ro(ro_f, ro_f, false);
+        ASSERT_NE(ro, nullptr);
+        DEFER(delete ro);
+        std::vector<char> rbuf(PAYLOAD, 0);
+        ASSERT_EQ(ro->pread(rbuf.data(), PAYLOAD, 0), static_cast<ssize_t>(PAYLOAD));
+        EXPECT_EQ(rbuf, wf_payload);
+    }
+
+    // 3. Compressed (-z) commits: inner ZFile trailer short write, ZFile header
+    //    init failure (new_zfile_builder returning nullptr), and multi-threaded
+    //    (--compress_threads=2) write failure must fail promptly without hanging.
+    {
+        lfs->unlink(out_c.c_str());
+        auto ok_z = run_commit_cli(bin, {"-z", full(reg_d), full(reg_i), full(out_c)});
+        ASSERT_FALSE(ok_z.timed_out) << ok_z.output;
+        ASSERT_TRUE(WIFEXITED(ok_z.wait_status)) << ok_z.output;
+        ASSERT_EQ(WEXITSTATUS(ok_z.wait_status), 0) << ok_z.output;
+        struct stat z_st = {};
+        ASSERT_EQ(::stat(full(out_c).c_str(), &z_st), 0);
+        ASSERT_GT(z_st.st_size, static_cast<off_t>(PAYLOAD / 2));
+
+        // Short write inside inner 512-byte ZFile trailer (without -t).
+        lfs->unlink(out_c.c_str());
+        auto fail_z_trailer = run_commit_cli(bin, {"-z", full(reg_d), full(reg_i), full(out_c)},
+                                             static_cast<rlim_t>(z_st.st_size - 256));
+        expect_cli_failed_cleanly(fail_z_trailer, "zfile-trailer");
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0);
+
+        // Short write during 512-byte ZFile header init -> new_zfile_builder returns nullptr.
+        lfs->unlink(out_c.c_str());
+        auto fail_z_hdr =
+            run_commit_cli(bin, {"-z", full(reg_d), full(reg_i), full(out_c)}, 256);
+        expect_cli_failed_cleanly(fail_z_hdr, "zfile-header-init");
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0);
+
+        // Multi-threaded (-z --compress_threads=2) mid-stream write failure must
+        // abort and exit non-zero before timeout without hanging.
+        lfs->unlink(out_c.c_str());
+        auto fail_z_mp = run_commit_cli(
+            bin, {"-z", "--compress_threads=2", full(reg_d), full(reg_i), full(out_c)},
+            static_cast<rlim_t>(z_st.st_size / 2), 10000);
+        expect_cli_failed_cleanly(fail_z_mp, "zfile-mp-write");
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0);
+    }
+
+    // 4. Compressed tar commit (-z -t): get exact final archive size on success,
+    //    then cap RLIMIT_FSIZE 512 bytes below final size so zfile finishes cleanly
+    //    but TarFile::close() fails writing the 2-block tar trailer.
+    {
+        lfs->unlink(out_c.c_str());
+        auto ok = run_commit_cli(bin, {"-z", "-t", full(reg_d), full(reg_i), full(out_c)});
+        ASSERT_FALSE(ok.timed_out) << ok.output;
+        ASSERT_TRUE(WIFEXITED(ok.wait_status)) << ok.output;
+        ASSERT_EQ(WEXITSTATUS(ok.wait_status), 0) << ok.output;
+        EXPECT_NE(ok.output.find("SUCCESSFULLY"), std::string::npos) << ok.output;
+        struct stat tar_st = {};
+        ASSERT_EQ(::stat(full(out_c).c_str(), &tar_st), 0);
+        ASSERT_GT(tar_st.st_size, 1024);
+
+        lfs->unlink(out_c.c_str());
+        auto fail_tar = run_commit_cli(bin, {"-z", "-t", full(reg_d), full(reg_i), full(out_c)},
+                                       static_cast<rlim_t>(tar_st.st_size - 512));
+        expect_cli_failed_cleanly(fail_tar, "tar-trailer");
+        EXPECT_NE(::access(full(out_c).c_str(), F_OK), 0) << "tar trailer failure left output";
+    }
+
+    // 5. Staging isolation & corrupt input: failing -f commit (bad input OR mid-
+    //    write failure) and non-force commit on existing output must leave the
+    //    pre-existing output file untouched.
+    {
+        auto bf = lfs->open(bad_d.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(bf, nullptr);
+        const char junk[64] = "not-an-lsmt-file";
+        ASSERT_EQ(bf->write(junk, sizeof(junk)), static_cast<ssize_t>(sizeof(junk)));
+        delete bf;
+
+        auto keep = lfs->open(out_c.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(keep, nullptr);
+        const char sentinel[] = "PRESERVE_ME";
+        ASSERT_EQ(keep->write(sentinel, sizeof(sentinel)), static_cast<ssize_t>(sizeof(sentinel)));
+        delete keep;
+
+        auto check_sentinel = [&](const char *label) {
+            auto check = lfs->open(out_c.c_str(), O_RDONLY);
+            ASSERT_NE(check, nullptr) << label;
+            DEFER(delete check);
+            char got[sizeof(sentinel)] = {};
+            ASSERT_EQ(check->read(got, sizeof(got)), static_cast<ssize_t>(sizeof(got))) << label;
+            EXPECT_EQ(memcmp(got, sentinel, sizeof(sentinel)), 0) << label;
+        };
+
+        auto r_bad = run_commit_cli(bin, {"-f", full(bad_d), full(reg_i), full(out_c)});
+        expect_cli_failed_cleanly(r_bad, "corrupt-input-f");
+        check_sentinel("corrupt-input-f");
+
+        auto r_fail_f = run_commit_cli(bin, {"-f", full(reg_d), full(reg_i), full(out_c)},
+                                       HeaderTrailer::SPACE + 2048);
+        expect_cli_failed_cleanly(r_fail_f, "mid-write-fail-f");
+        check_sentinel("mid-write-fail-f");
+
+        auto r_exists = run_commit_cli(bin, {full(reg_d), full(reg_i), full(out_c)});
+        expect_cli_failed_cleanly(r_exists, "exists-no-f");
+        check_sentinel("exists-no-f");
+    }
+
+    // 6. Isolated output directory checks: verify zero leftover staging files
+    //    (.overlaybd-commit.tmp.*) on initial tar header failure, --upload cred
+    //    init failure, multi-threaded (-z --compress_threads=2) write failure,
+    //    and normal multi-threaded (-z --compress_threads=2) success.
+    {
+        std::string tmpl = dir + "/cli_iso_XXXXXX";
+        std::vector<char> tmpl_buf(tmpl.begin(), tmpl.end());
+        tmpl_buf.push_back('\0');
+        char *created_root = ::mkdtemp(tmpl_buf.data());
+        ASSERT_NE(created_root, nullptr) << strerror(errno);
+        const std::string iso_root(created_root);
+        const std::string iso_dir = iso_root + "/out";
+        const std::string iso_out = iso_dir + "/out.commit";
+        const std::string bad_cred = iso_root + "/bad_cred.json";
+        ASSERT_EQ(::mkdir(iso_dir.c_str(), 0755), 0) << strerror(errno);
+
+        auto list_dir_entries = [](const std::string &d, bool *ok = nullptr) {
+            std::vector<std::string> entries;
+            ::DIR *dp = ::opendir(d.c_str());
+            if (!dp) {
+                if (ok)
+                    *ok = false;
+                ADD_FAILURE() << "opendir failed for " << d << ": " << strerror(errno);
+                return entries;
+            }
+            if (ok)
+                *ok = true;
+            while (auto *ent = ::readdir(dp)) {
+                if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+                    entries.emplace_back(ent->d_name);
+            }
+            ::closedir(dp);
+            return entries;
+        };
+        auto clear_iso = [&]() {
+            bool ok = false;
+            auto entries = list_dir_entries(iso_dir, &ok);
+            ASSERT_TRUE(ok);
+            for (const auto &e : entries)
+                ::unlink((iso_dir + "/" + e).c_str());
+        };
+        DEFER({
+            if (::DIR *dp = ::opendir(iso_dir.c_str())) {
+                while (auto *ent = ::readdir(dp)) {
+                    if (strcmp(ent->d_name, ".") != 0 && strcmp(ent->d_name, "..") != 0)
+                        ::unlink((iso_dir + "/" + ent->d_name).c_str());
+                }
+                ::closedir(dp);
+            }
+            ::rmdir(iso_dir.c_str());
+            ::unlink(bad_cred.c_str());
+            ::rmdir(iso_root.c_str());
+        });
+
+        // Initial tar header short write (512 < 1536 bytes): must exit cleanly
+        // with zero files left in iso_dir.
+        clear_iso();
+        auto r_tar_hdr = run_commit_cli(bin, {"-z", "-t", full(reg_d), full(reg_i), iso_out}, 512);
+        expect_cli_failed_cleanly(r_tar_hdr, "tar-init-header");
+        bool dir_ok = false;
+        auto tar_entries = list_dir_entries(iso_dir, &dir_ok);
+        ASSERT_TRUE(dir_ok);
+        EXPECT_TRUE(tar_entries.empty()) << "tar init left staging file";
+
+        // --upload credential parse failure (after staging file creation): must
+        // clean up staging file and leave iso_dir empty.
+        {
+            int fd = ::open(bad_cred.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+            ASSERT_GE(fd, 0) << strerror(errno);
+            const char bad_json[] = "not-valid-json";
+            ASSERT_EQ(::write(fd, bad_json, sizeof(bad_json)),
+                      static_cast<ssize_t>(sizeof(bad_json)));
+            ASSERT_EQ(::close(fd), 0);
+        }
+        clear_iso();
+        auto r_upload = run_commit_cli(
+            bin, {"-z", "--upload", "https://127.0.0.1:1/v2/test/blobs/uploads/",
+                  "--cred_file_path", bad_cred, full(reg_d), full(reg_i), iso_out});
+        expect_cli_failed_cleanly(r_upload, "upload-cred-fail");
+        auto upload_entries = list_dir_entries(iso_dir, &dir_ok);
+        ASSERT_TRUE(dir_ok);
+        EXPECT_TRUE(upload_entries.empty()) << "upload init left staging file";
+
+        // Multi-threaded (-z --compress_threads=2) short write fails cleanly
+        // without hanging and leaves zero staging files in iso_dir.
+        clear_iso();
+        auto r_mp_fail = run_commit_cli(
+            bin, {"-z", "--compress_threads=2", full(reg_d), full(reg_i), iso_out},
+            static_cast<rlim_t>(PAYLOAD / 2), 10000);
+        expect_cli_failed_cleanly(r_mp_fail, "mp-zfile-short-write");
+        auto mp_fail_entries = list_dir_entries(iso_dir, &dir_ok);
+        ASSERT_TRUE(dir_ok);
+        EXPECT_TRUE(mp_fail_entries.empty()) << "mp zfile fail left staging file";
+
+        // Normal multi-threaded (-z --compress_threads=2) commit succeeds cleanly
+        // and leaves only the published target file in iso_dir.
+        clear_iso();
+        auto r_mp_ok = run_commit_cli(
+            bin, {"-z", "--compress_threads=2", full(reg_d), full(reg_i), iso_out});
+        ASSERT_FALSE(r_mp_ok.timed_out) << r_mp_ok.output;
+        ASSERT_TRUE(WIFEXITED(r_mp_ok.wait_status)) << r_mp_ok.output;
+        ASSERT_EQ(WEXITSTATUS(r_mp_ok.wait_status), 0) << r_mp_ok.output;
+        EXPECT_NE(r_mp_ok.output.find("SUCCESSFULLY"), std::string::npos) << r_mp_ok.output;
+        auto entries = list_dir_entries(iso_dir, &dir_ok);
+        ASSERT_TRUE(dir_ok);
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(entries[0], "out.commit");
+
+        // Compressed tar commit under restrictive umask(0222) strips write bits
+        // on the created staging file (0444); must succeed by using the already-
+        // open exclusive fd directly without closing and reopening by path.
+        clear_iso();
+        auto r_tar_umask = run_commit_cli(
+            bin, {"-z", "-t", full(reg_d), full(reg_i), iso_out}, RLIM_INFINITY, 15000, 0222);
+        ASSERT_FALSE(r_tar_umask.timed_out) << r_tar_umask.output;
+        ASSERT_TRUE(WIFEXITED(r_tar_umask.wait_status)) << r_tar_umask.output;
+        ASSERT_EQ(WEXITSTATUS(r_tar_umask.wait_status), 0) << r_tar_umask.output;
+        EXPECT_NE(r_tar_umask.output.find("SUCCESSFULLY"), std::string::npos) << r_tar_umask.output;
+        auto umask_entries = list_dir_entries(iso_dir, &dir_ok);
+        ASSERT_TRUE(dir_ok);
+        ASSERT_EQ(umask_entries.size(), 1u);
+        EXPECT_EQ(umask_entries[0], "out.commit");
+        struct stat ro_st = {};
+        ASSERT_EQ(::stat(iso_out.c_str(), &ro_st), 0);
+        EXPECT_EQ(ro_st.st_mode & 0777, 0444u);
+    }
 }
 
 int main(int argc, char **argv) {

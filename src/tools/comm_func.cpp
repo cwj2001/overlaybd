@@ -108,13 +108,13 @@ IFile *create_uploader(ZFile::CompressArgs *zfile_args,  IFile *src,
     std::string username, password;
     if (load_cred_from_file(cred_file_path, upload_url, username, password) <  0) {
         fprintf(stderr, "failed to read upload cred file\n");
-        exit(-1);
+        return nullptr;
     }
     auto upload_builder = new_registry_uploader(src, upload_url, username, password,
         timeout_minute*60*1000*1000, upload_bs_KB*1024, tls_cert_path.c_str(), tls_key_path.c_str());
     if (upload_builder == nullptr) {
         fprintf(stderr, "failed to init upload\n");
-        exit(-1);
+        return nullptr;
     }
     return upload_builder;
 }

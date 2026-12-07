@@ -674,6 +674,76 @@ TEST_F(TarTest, tar_fallocate_whole_file) {
     EXPECT_EQ(512, recorder->last_len);
 }
 
+TEST_F(TarTest, tar_adaptor_failure_preserves_caller_file_ownership) {
+    const std::string fn = "truncated_pax.tar";
+    DEFER(fs->unlink(fn.c_str()));
+    {
+        auto f = fs->open(fn.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        ASSERT_NE(nullptr, f);
+        DEFER(delete f);
+        char block[T_BLOCKSIZE];
+        memset(block, 0, sizeof(block));
+        auto *hdr = reinterpret_cast<TarHeader *>(block);
+        hdr->typeflag = PAX_HEADER;
+        snprintf(hdr->name, sizeof(hdr->name), "overlaybd.pax");
+        int_to_oct_nonull(20, hdr->size, 12);
+        strncpy(hdr->version, TVERSION, TVERSLEN);
+        strncpy(hdr->magic, TMAGIC, TMAGLEN);
+        int_to_oct(hdr->crc_calc(), hdr->chksum, 8);
+        ASSERT_EQ((ssize_t)sizeof(block), f->pwrite(block, sizeof(block), 0));
+    }
+
+    auto file = fs->open(fn.c_str(), O_RDONLY);
+    ASSERT_NE(nullptr, file);
+    ASSERT_EQ(1, is_tar_file(file));
+    EXPECT_EQ(nullptr, new_tar_file_adaptor(file));
+    // Caller must still own an open, live file handle on adaptor failure.
+    struct stat st = {};
+    EXPECT_EQ(0, file->fstat(&st));
+    EXPECT_EQ((off_t)T_BLOCKSIZE, st.st_size);
+    delete file;
+}
+
+TEST_F(TarTest, tar_fs_open_header_short_write_sets_eio_and_keeps_path) {
+    class ShortHeaderFile : public photon::fs::ForwardFile_Ownership {
+    public:
+        explicit ShortHeaderFile(photon::fs::IFile *f)
+            : photon::fs::ForwardFile_Ownership(f, true) {}
+        ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+            // Simulate a positive short write that leaves stale errno (EEXIST).
+            errno = EEXIST;
+            return count > 0 ? 1 : 0;
+        }
+    };
+    class ShortHeaderFS : public photon::fs::ForwardFS_Ownership {
+    public:
+        int unlink_calls = 0;
+        explicit ShortHeaderFS(photon::fs::IFileSystem *base)
+            : photon::fs::ForwardFS_Ownership(base, false) {}
+        photon::fs::IFile *open(const char *pathname, int flags, mode_t mode) override {
+            auto *f = m_fs->open(pathname, flags, mode);
+            return f ? new ShortHeaderFile(f) : nullptr;
+        }
+        int unlink(const char *pathname) override {
+            ++unlink_calls;
+            return m_fs->unlink(pathname);
+        }
+    };
+
+    const std::string fn = "tar_short_init.tar";
+    fs->unlink(fn.c_str());
+    DEFER(fs->unlink(fn.c_str()));
+
+    auto *short_fs = new ShortHeaderFS(fs);
+    auto *tarfs = new_tar_fs_adaptor(short_fs);
+    DEFER(delete tarfs);
+
+    errno = EEXIST;
+    EXPECT_EQ(nullptr, tarfs->open(fn.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600));
+    EXPECT_EQ(EIO, errno);
+    EXPECT_EQ(0, short_fs->unlink_calls);
+}
+
 TEST_F(TarTest, layer_names_unrooted) {
     check_layer_names("");
 }
