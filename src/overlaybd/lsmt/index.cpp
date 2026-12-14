@@ -731,6 +731,21 @@ public:
         mapping.insert(it, m);
     }
 
+    virtual void truncate(uint64_t end_block) override {
+        auto it = mapping.lower_bound(SegmentMapping(end_block, 1, 0));
+        if (it != mapping.end() && it->offset < end_block) {
+            auto p = const_cast<SegmentMapping *>(&*it);
+            alloc_blk -= *p;
+            p->backward_end_to(end_block);
+            alloc_blk += *p;
+            ++it;
+        }
+        while (it != mapping.end()) {
+            alloc_blk -= *it;
+            it = mapping.erase(it);
+        }
+    }
+
     virtual size_t lookup(Segment s, /* OUT */ SegmentMapping *pm, size_t n) const override {
         if (s.length == 0)
             return 0;
@@ -819,6 +834,7 @@ public:
         m_index0 = index0;
         m_backing_index = const_cast<Index *>(index);
         mapping = index0->mapping;
+        alloc_blk.m_alloc = index0->block_count();
         m_ownership = ownership;
 
         for (auto &x : mapping)

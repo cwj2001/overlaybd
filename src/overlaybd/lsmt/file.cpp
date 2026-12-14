@@ -925,6 +925,7 @@ public:
     mutable photon::rwlock m_lsmt_rwlock;
     photon::mutex m_append_mtx;
     IndexLog *m_log = nullptr;
+    int m_error = 0;
 
     LSMTFile() {
         m_compacted_idx_size.store(0);
@@ -1064,7 +1065,13 @@ public:
     }
     virtual ssize_t pread(void *buf, size_t count, off_t offset) override {
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
+            errno = EBADF;
+            return -1;
+        }
+        if (m_error == EBADF) {
             errno = EBADF;
             return -1;
         }
@@ -1119,8 +1126,14 @@ public:
         // restack() and resize() take the write side, so every writer waits here
         // while the layer stack, the layer type or m_vsize changes
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         return do_pwrite(buf, count, offset);
@@ -1256,8 +1269,14 @@ public:
 
     virtual int discard(SegmentMapping &m) {
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         if ((uint64_t)m.end() * ALIGNMENT > m_vsize)
@@ -1341,8 +1360,14 @@ public:
         if ((target_size % ALIGNMENT4K) != 0)
             LOG_ERROR_RETURN(EINVAL, -1, "target size must be 4K aligned, got `", target_size);
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::WLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         uint64_t current = m_vsize;
@@ -1406,51 +1431,125 @@ public:
         return compact(opts, _no_use_var);
     }
 
+    int rollback_seal(IFile *file, off_t orig_eof, int error) {
+        if (file->ftruncate(orig_eof) != 0) {
+            m_error = EUCLEAN;
+            LOG_ERRNO_RETURN(m_error, -1, "failed to undo seal at ` after error `", orig_eof,
+                             error);
+        }
+        errno = error;
+        return -1;
+    }
+
+    // The caller holds m_lsmt_rwlock for writing and m_index_rwlock.
+    int seal_writable_layer(off_t &orig_eof, IFileRO **reopen_as = nullptr) {
+        auto file = m_files[m_rw_tag];
+        orig_eof = file->lseek(0, SEEK_END);
+        if (orig_eof < 0)
+            LOG_ERROR_RETURN(0, -1, "failed to seek to end of data file: `", ERRNO());
+
+        LayerInfo layer;
+        if (m_filetype != LSMTFileType::WarpFile) {
+            ALIGNED_MEM4K(hdr, HeaderTrailer::SPACE);
+            errno = 0;
+            auto pht = verify_ht(file, hdr);
+            if (!pht)
+                LOG_ERROR_RETURN(errno ? errno : EINVAL, -1, "invalid writable data file header");
+            if (!pht->is_data_file() || pht->is_sealed())
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid writable data file header");
+        }
+        if (load_layer_info(&file, 1, layer, true) != 0)
+            return -1;
+        if (m_rw_type == RWType::Sparse &&
+            (layer.virtual_size != m_vsize ||
+             orig_eof != static_cast<off_t>(HeaderTrailer::SPACE + m_vsize)))
+            LOG_ERROR_RETURN(EINVAL, -1, "inconsistent sparse layer size");
+
+        // ComboIndex holds the live writable mappings itself, not in front_index().
+        auto index_size = rw_index()->size();
+        unique_ptr<SegmentMapping[]> mapping(index_size ? rw_index()->dump(ALIGNMENT) : nullptr);
+        auto records = mapping.get();
+        if (index_size > 0) {
+            if (m_filetype != LSMTFileType::WarpFile) {
+                for (size_t i = 0; i < index_size; ++i)
+                    records[i].tag = 0;
+            }
+            index_size = compress_raw_index(records, index_size);
+            if (index_size > MAX_LSMT_RO_INDEX_SIZE)
+                LOG_ERROR_RETURN(EFBIG, -1, "sealed index too large: `", index_size);
+        }
+
+        unique_ptr<IMemoryIndex> index;
+        if (reopen_as || m_filetype != LSMTFileType::WarpFile) {
+            bool transfer = reopen_as && index_size;
+            index.reset(create_memory_index(records, index_size, HeaderTrailer::SPACE / ALIGNMENT,
+                                            orig_eof / ALIGNMENT, transfer, m_vsize));
+            if (!index)
+                LOG_ERROR_RETURN(EINVAL, -1, "invalid sealed index");
+            if (transfer)
+                mapping.release();
+        }
+
+        auto bytes = index_size * sizeof(SegmentMapping);
+        ssize_t index_bytes = (bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+        if (index_size > 0) {
+            memset(reinterpret_cast<char *>(records) + bytes, 0, index_bytes - bytes);
+            errno = 0;
+            auto ret = file->pwrite(records, index_bytes, orig_eof);
+            if (ret != index_bytes) {
+                int err = (ret < 0 && errno != 0) ? errno : EIO;
+                LOG_ERROR("failed to write index, ret: `, `", ret, ERRNO(err));
+                return rollback_seal(file, orig_eof, err);
+            }
+        }
+        errno = 0;
+        auto ret = write_header_trailer(file, false, true, true, orig_eof, index_size, layer,
+                                        orig_eof + index_bytes);
+        if (ret != static_cast<int>(HeaderTrailer::SPACE)) {
+            int err = (ret < 0 && errno != 0) ? errno : EIO;
+            LOG_ERROR("failed to write trailer, ret: `, `", ret, ERRNO(err));
+            return rollback_seal(file, orig_eof, err);
+        }
+
+        if (reopen_as) {
+            auto p = new LSMTReadOnlyFile;
+            p->m_index = index.release();
+            p->m_uuid = {layer.uuid};
+            p->m_vsize = m_vsize;
+            p->m_file_ownership = m_file_ownership;
+            if (m_filetype == LSMTFileType::WarpFile) {
+                p->m_files = {m_files.back()};
+                m_file_ownership = false;
+            } else {
+                p->m_files = {file};
+                m_files[m_rw_tag] = nullptr;
+            }
+            *reopen_as = p;
+        }
+        return 0;
+    }
+
     virtual int close_seal(IFileRO **reopen_as = nullptr) override {
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::WLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
             return -1;
         }
+        if (m_error != 0) {
+            errno = m_error;
+            return -1;
+        }
         if (flush_index_log() != 0)
             return -1;
-        auto m_index0 = (IMemoryIndex0 *)m_index;
-        unique_ptr<SegmentMapping[]> mapping;
-        size_t index_size;
         {
             photon::scoped_rwlock ilock(m_index_rwlock, photon::RLOCK);
-            mapping.reset(m_index0->dump(ALIGNMENT));
-            index_size = m_index0->size();
-        }
-        uint64_t index_offset = m_files[m_rw_tag]->lseek(0, SEEK_END);
-        ssize_t index_bytes = index_size * sizeof(SegmentMapping);
-        index_bytes = (index_bytes + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
-        auto ret = m_files[m_rw_tag]->pwrite(mapping.get(), index_bytes, index_offset);
-        if (ret < index_bytes)
-            LOG_ERRNO_RETURN(0, -1, "failed to write index.");
-
-        LayerInfo layer;
-        if (load_layer_info(&m_files[m_rw_tag], 1, layer, true) != 0)
-            return -1;
-        ret = write_header_trailer(m_files[m_rw_tag], false, true, true, index_offset, index_size,
-                                   layer, index_offset + index_bytes);
-        if (ret < 0)
-            LOG_ERRNO_RETURN(0, -1, "failed to write trailer.");
-        if (reopen_as) {
-            auto new_index =
-                create_memory_index(mapping.release(), index_size,
-                                    HeaderTrailer::SPACE / ALIGNMENT, index_offset / ALIGNMENT);
-            if (new_index == nullptr) {
-                LOG_ERROR("create memory index of reopen file failed.");
-                return do_close();
-            }
-            auto p = new LSMTReadOnlyFile;
-            p->m_index = new_index;
-            p->m_files = {m_files.back()};//p->m_files = {nullptr, m_files.back()};
-            p->m_vsize = m_vsize;
-            p->m_file_ownership = m_file_ownership;
-            m_file_ownership = false;
-            *reopen_as = p;
+            if (!ilock)
+                return -1;
+            off_t orig_eof;
+            if (seal_writable_layer(orig_eof, reopen_as) != 0)
+                return -1;
         }
         return do_close();
     }
@@ -1521,56 +1620,9 @@ public:
         return compact(opts, _no_use_var);
     }
 
-    // everything the swap needs is prepared up front, so that the swap itself can
-    // not fail
-    struct RestackPlan {
-        LSMTReadOnlyFile *gc_layer = nullptr; // view of the sealed layer
-        IFile *sealed = nullptr;              // the sealed data file, not owned
-        IMemoryIndex *new_backing = nullptr;  // new backing index of the combo index
-    };
-
-    // the caller holds m_lsmt_rwlock (write side) and the WLOCK of m_index_rwlock
-    int prepare_restack(LSMTFile *upper, RestackPlan &plan) {
-        // the upper may have been created before a grow; keep the live size
-        if (upper->m_vsize != m_vsize && upper->update_vsize(m_vsize) != 0)
-            LOG_ERROR_RETURN(0, -1, "failed to sync the upper's vsize");
-        /* ==== close_seal the top RW layer and reopen it. ==== */
-        auto fseal = (LSMTFile*)open_file_rw(m_files[m_rw_tag], m_log->file(), false);
-        if (fseal==nullptr){
-            return -1;
-        }
-        DEFER(safe_delete(fseal));
-        IFileRO *gc_layer = nullptr;
-        if (fseal->close_seal(&gc_layer)!=0){
-            LOG_ERROR_RETURN(0, -1, "close seal top RW layer failed.");
-        }
-        if (gc_layer == nullptr){
-            LOG_ERROR_RETURN(0, -1, "reopen sealed RW layer failed.");
-        }
-        plan.gc_layer = (LSMTReadOnlyFile *)gc_layer;
-        plan.sealed = plan.gc_layer->get_file(0);
-
-        plan.new_backing = ((IComboIndex *)m_index)->prepare_commit(1);
-        if (plan.new_backing == nullptr)
-            LOG_ERROR_RETURN(0, -1, "prepare backing index failed.");
-
-        /* ==== reserve m_files[0] for the sealed layer. ==== */
-        LOG_INFO("m_files.insert new layer: file ptr: 0x`", upper->m_files[0]);
-        m_files.reserve(m_files.size() + 1);
-        return 0;
-    }
-
-    static void discard_restack(RestackPlan &plan) {
-        safe_delete(plan.gc_layer);
-        plan.gc_layer = nullptr;
-        plan.sealed = nullptr;
-        safe_delete(plan.new_backing);
-        plan.new_backing = nullptr;
-    }
-
-    // moves pointers only
-    void commit_restack(LSMTFile *upper, RestackPlan &plan) {
-        m_files.insert(m_files.begin(), plan.sealed);
+    // All fallible work is done before the commit callback.
+    void commit_restack(LSMTFile *upper, IFile *sealed, IMemoryIndex *new_backing) {
+        m_files.insert(m_files.begin(), sealed);
         m_rw_tag++;
         m_files[m_rw_tag] = upper->m_files[0]; // fnew_layer;
         LOG_DEBUG("m_files.size(): `, rw_tag: `", m_files.size(), m_rw_tag);
@@ -1579,15 +1631,13 @@ public:
         m_data_offset = upper->m_data_offset.load();
         m_data_file_direct_io = upper->m_data_file_direct_io;
         m_append_only = upper->m_append_only;
-        ((IComboIndex *)m_index)->apply_commit(plan.new_backing);
-        plan.new_backing = nullptr;
+        rw_index()->apply_commit(new_backing);
         // the new upper takes over writes here, under the same locks as the seal
-        ((IComboIndex *)m_index)->front_index((IMemoryIndex0 *)upper->m_index);
-        safe_delete(plan.gc_layer);
-        plan.gc_layer = nullptr;
+        rw_index()->front_index(upper->index());
         safe_delete(m_log);
         m_log = upper->m_log;
         upper->m_log = nullptr;
+        upper->m_error = EBADF;
     }
 
     int restack(IFileRW* upper_layer) override {
@@ -1595,34 +1645,67 @@ public:
     }
 
     int restack(IFileRW *upper_layer, const std::function<int()> &commit) override {
-        auto upper = (LSMTFile *)upper_layer;
-        if (!upper || m_filetype != upper->m_filetype) {
-            LOG_ERROR_RETURN(EINVAL, -1,
-                             "restack requires matching upper layer type (current=`, new=`)",
-                             static_cast<int>(m_filetype),
-                             upper ? static_cast<int>(upper->m_filetype) : -1);
-        }
-        // exclude every writer: the seal, the commit callback and the layer stack
-        // swap below must not interleave with a write transaction
-        photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::WLOCK);
+        auto upper = dynamic_cast<LSMTFile *>(upper_layer);
+        if (m_filetype == LSMTFileType::WarpFile ||
+            (upper && upper->m_filetype == LSMTFileType::WarpFile))
+            LOG_ERROR_RETURN(ENOTSUP, -1, "cannot restack WarpFile");
+        if (!upper || upper == this || m_filetype != upper->m_filetype)
+            LOG_ERROR_RETURN(EINVAL, -1, "restack requires a different upper of matching type");
+
+        // Lock both layers in address order through validation, seal, callback and swap.
+        const bool this_first = std::less<LSMTFile *>{}(this, upper);
+        photon::scoped_rwlock first((this_first ? this : upper)->m_lsmt_rwlock, photon::WLOCK);
+        if (!first)
+            return -1;
+        photon::scoped_rwlock second((this_first ? upper : this)->m_lsmt_rwlock, photon::WLOCK);
+        if (!second)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
             return -1;
         }
+        if (m_error != 0) {
+            errno = m_error;
+            return -1;
+        }
+        if (upper->m_error != 0) {
+            errno = upper->m_error;
+            return -1;
+        }
+        if (m_rw_tag == UINT8_MAX)
+            LOG_ERROR_RETURN(EINVAL, -1, "no layer tag available for restack");
+        if (!upper->m_index || upper->m_index->size() != 0 || upper->m_files.size() != 1 ||
+            upper->m_files[0] == m_files[m_rw_tag] ||
+            (upper->m_rw_type != RWType::Sparse && !upper->m_log))
+            LOG_ERROR_RETURN(EINVAL, -1, "restack requires an empty, unstacked writable upper");
+        if (!rw_index()->backing_index())
+            LOG_ERROR_RETURN(EINVAL, -1, "restack requires a backing index");
         if (flush_index_log() != 0)
             LOG_ERRNO_RETURN(0, -1, "flush index log before restack failed");
         photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
-        LOG_INFO("restack new rwlayer, seal old.");
-        RestackPlan plan;
-        // a failed seal only appends unreachable bytes to the data file, which
-        // neither the running device nor a reopen of the layer looks at
-        if (prepare_restack((LSMTFile *)upper_layer, plan) != 0 ||
-            (commit && commit() != 0)) {
-            discard_restack(plan);
-            LOG_ERROR("restack new rwlayer aborted.");
+        if (!ilock)
+            return -1;
+
+        // The upper may have been created before a grow; keep the live size.
+        if (upper->m_vsize != m_vsize && upper->update_vsize(m_vsize) != 0)
+            LOG_ERROR_RETURN(0, -1, "failed to sync the upper's vsize");
+        unique_ptr<IMemoryIndex> new_backing(rw_index()->prepare_commit(1));
+        if (!new_backing)
+            LOG_ERROR_RETURN(0, -1, "prepare backing index failed.");
+        m_files.reserve(m_files.size() + 1);
+
+        auto sealed = m_files[m_rw_tag];
+        off_t orig_eof;
+        if (seal_writable_layer(orig_eof) != 0)
+            return -1;
+        if (commit && commit() != 0) {
+            int err = errno;
+            if (m_rw_type == RWType::Sparse)
+                return rollback_seal(sealed, orig_eof, err);
+            // Append/Hybrid ignore the sealed tail on reopen.
             return -1;
         }
-        commit_restack((LSMTFile *)upper_layer, plan);
+        commit_restack(upper, sealed, new_backing.release());
         LOG_INFO("current ro layers count: `", m_files.size() - 1);
         return 0;
     }
@@ -1679,8 +1762,14 @@ public:
     // virtual int discard(off_t offset, off_t len) override
     virtual int discard(SegmentMapping &m) override {
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         if ((uint64_t)m.end() * ALIGNMENT > m_vsize)
@@ -1689,9 +1778,11 @@ public:
                              m.offset * ALIGNMENT, m.length * ALIGNMENT, m_vsize);
         m.moffset = (uint64_t)(m.offset + (HeaderTrailer::SPACE / ALIGNMENT));
         LOG_DEBUG(m);
-        index_insert(m);
-        return m_files[m_rw_tag]->trim(m.offset * ALIGNMENT + HeaderTrailer::SPACE,
-                                       m.length * ALIGNMENT);
+        auto ret = m_files[m_rw_tag]->trim(m.offset * ALIGNMENT + HeaderTrailer::SPACE,
+                                           m.length * ALIGNMENT);
+        if (ret == 0)
+            index_insert(m);
+        return ret;
     }
 
     // keep the range allocated but uninitialized, so it reads back as zero and
@@ -1699,8 +1790,14 @@ public:
     // hole that falls through to the lower layers
     int zero_range(off_t offset, off_t len) override {
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         if (offset < 0 || (uint64_t)offset > m_vsize ||
@@ -1789,12 +1886,36 @@ public:
         if ((vsize % ALIGNMENT4K) != 0)
             LOG_ERROR_RETURN(EINVAL, -1, "sparse layer virtual size must be 4K aligned, got `",
                              vsize);
-        m_vsize = vsize;
-        if (update_header_vsize(m_files[m_rw_tag], vsize) < 0) {
-            LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
+        const auto prev_vsize = m_vsize;
+        const bool shrinking = vsize < prev_vsize;
+        auto resize_data = [&] {
+            if (update_header_vsize(m_files[m_rw_tag], vsize) < 0) {
+                LOG_ERROR_RETURN(0, -1, "failed to update data vsize");
+            }
+            if (m_files[m_rw_tag]->ftruncate(vsize + HeaderTrailer::SPACE) != 0) {
+                int err = errno;
+                if (update_header_vsize(m_files[m_rw_tag], prev_vsize) != 0) {
+                    m_error = EUCLEAN;
+                    LOG_ERRNO_RETURN(m_error, -1,
+                                     "failed to restore sparse header vsize after truncate error `",
+                                     err);
+                }
+                errno = err;
+                return -1;
+            }
+            m_vsize = vsize;
+            return 0;
+        };
+        if (shrinking && m_index != nullptr) {
+            photon::scoped_rwlock ilock(m_index_rwlock, photon::WLOCK);
+            if (!ilock)
+                return -1;
+            if (resize_data() != 0)
+                return -1;
+            static_cast<IMemoryIndex0 *>(m_index)->truncate(vsize / ALIGNMENT);
+            return 0;
         }
-        m_files[m_rw_tag]->ftruncate(vsize + HeaderTrailer::SPACE);
-        return 0;
+        return resize_data();
     }
 
 };
@@ -1848,8 +1969,14 @@ public:
         LOG_DEBUG("RemoteMapping: {offset: `, count: `, roffset: `}", lba.offset, lba.count,
                   lba.roffset);
         photon::scoped_rwlock lsmt_lock(m_lsmt_rwlock, photon::RLOCK);
+        if (!lsmt_lock)
+            return -1;
         if (m_index == nullptr) {
             errno = EBADF;
+            return -1;
+        }
+        if (m_error != 0) {
+            errno = m_error;
             return -1;
         }
         if (lba.offset < 0 || (uint64_t)lba.offset > m_vsize ||
@@ -2593,6 +2720,10 @@ IFileRW *stack_files(IFileRW *upper_layer, IFileRO *lower_layers, bool ownership
     auto l = (LSMTReadOnlyFile *)lower_layers;
     if (!u)
         LOG_ERROR_RETURN(EINVAL, nullptr, "invalid upper layer");
+    if (u->m_error != 0) {
+        errno = u->m_error;
+        return nullptr;
+    }
     if (!l)
         return upper_layer;
 

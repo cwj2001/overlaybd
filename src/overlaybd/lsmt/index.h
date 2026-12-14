@@ -141,6 +141,9 @@ public:
     // insert a new segment mapping to the index
     virtual void insert(SegmentMapping m) = 0;
 
+    // drop writable mappings at or beyond `end_block`, clipping any straddling one
+    virtual void truncate(uint64_t end_block) = 0;
+
     // dump the the whole index as an array
     // memory allocation is aligned to the `alignment`
     virtual SegmentMapping *dump(size_t alignment = 0) const = 0;

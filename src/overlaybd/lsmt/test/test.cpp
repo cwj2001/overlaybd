@@ -767,11 +767,19 @@ TEST_F(HybridFileTest, index_log_error_retry) {
 class FaultyIndexFile : public photon::fs::ForwardFile_Ownership {
 public:
     int short_writes = 0, failed_writes = 0;
-    bool fail_truncate = false;
+    size_t short_size = 0;
+    bool fail_truncate = false, fail_seek = false;
     explicit FaultyIndexFile(IFile *file) : ForwardFile_Ownership(file, true) {
     }
+    off_t lseek(off_t offset, int whence) override {
+        if (fail_seek) {
+            errno = ESPIPE;
+            return -1;
+        }
+        return m_file->lseek(offset, whence);
+    }
     virtual ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
-        if (short_writes > 0) {
+        if (short_writes > 0 && (!short_size || count == short_size)) {
             short_writes--;
             return m_file->pwrite(buf, count / 2, offset);
         }
@@ -906,6 +914,317 @@ public:
         (*deleted)++;
     }
 };
+
+class RestackTest : public HybridFileTest {
+public:
+    unique_ptr<IFileRO> lower;
+    unique_ptr<IFileRW> upper, next, file;
+    FaultyIndexFile *data;
+
+    void stack(RWType type, int log_mode = O_RDWR, HybridIO seed = {}) {
+        file.reset();
+        expected.clear();
+        unique_ptr<IFileRW> base(create_file_rw());
+        ASSERT_NE(nullptr, base);
+        do_io(base.get(), {0, 64, 0x11});
+        IFileRO *ro = nullptr;
+        ASSERT_EQ(0, base->close_seal(&ro));
+        ASSERT_NE(nullptr, ro);
+        lower.reset(ro);
+
+        name_next_layer();
+        data = new FaultyIndexFile(lfs->open(layer_data, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+        LayerInfo info(data);
+        if (type != RWType::Sparse)
+            info.findex = lfs->open(layer_index, log_mode | O_CREAT | O_TRUNC, S_IRWXU);
+        info.rw_type = type;
+        info.virtual_size = vsize;
+        upper.reset(LSMT::create_file_rw(info, true));
+        ASSERT_NE(nullptr, upper);
+        if (seed.length)
+            do_io(upper.get(), seed);
+        file.reset(stack_files(upper.get(), lower.get(), false, false));
+        ASSERT_NE(nullptr, file);
+        next.reset(create_file_rw(type));
+        ASSERT_NE(nullptr, next);
+    }
+
+    void restack_and_verify() {
+        ASSERT_EQ(0, file->restack(next.get()));
+        // As in ImageFile, the lower owns the borrowed stack's new backing index.
+        ASSERT_EQ(0, lower->index(static_cast<IComboIndex *>(file->index())->backing_index()));
+        verify(file.get());
+        IFile *layers[] = {lower->get_file(0), data};
+        unique_ptr<IFileRO> reopened(open_files_ro(layers, LEN(layers)));
+        ASSERT_NE(nullptr, reopened);
+        verify(reopened.get());
+    }
+};
+
+TEST_F(RestackTest, logless_sparse_discard) {
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Sparse));
+    do_io(file.get(), {0, 16, 0x22});
+    do_io(file.get(), {8, 8, 0}); // the hole must still mask the lower layer
+    verify(file.get());
+    restack_and_verify();
+}
+
+#ifdef PHOTON_ENABLE_RESIZE
+TEST_F(RestackTest, sparse_shrink) {
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Sparse, O_RDWR, {0, 8, 0x22}));
+    EXPECT_EQ(8u, file->index()->block_count());
+    unique_ptr<IFile> aligned(new_aligned_file_adaptor(file.get(), ALIGNMENT4K, true, false));
+    ASSERT_NE(nullptr, aligned);
+    ASSERT_EQ(0, make_extfs(aligned.get()));
+    const auto larger = 2 * vsize;
+    ASSERT_EQ(0, file->resize(larger, true));
+    constexpr ssize_t block = ALIGNMENT4K;
+    memset(buf, 0x5a, 2 * block);
+    ASSERT_EQ(2 * block, file->pwrite(buf, 2 * block, vsize - block));
+    ASSERT_EQ(block, file->pwrite(buf, block, vsize + 2 * block));
+
+    data->fail_truncate = true;
+    ASSERT_EQ(-1, file->resize(vsize, true));
+    EXPECT_EQ(EIO, errno);
+    data->fail_truncate = false;
+    ALIGNED_MEM4K(readback, block);
+    auto ht = verify_ht(data, readback);
+    ASSERT_NE(nullptr, ht);
+    EXPECT_EQ(larger, ht->virtual_size + 0);
+    EXPECT_EQ((off_t)(larger + HeaderTrailer::SPACE), data->lseek(0, SEEK_END));
+    struct stat st;
+    ASSERT_EQ(0, file->fstat(&st));
+    EXPECT_EQ((off_t)larger, st.st_size);
+    ASSERT_EQ(block, file->pread(readback, block, vsize + 2 * block));
+    EXPECT_EQ(0, memcmp(buf, readback, block));
+
+    ASSERT_EQ(0, file->resize(vsize, true));
+    EXPECT_LT(file->index()->block_count(), larger / ALIGNMENT);
+    ASSERT_EQ(0, file->restack(next.get()));
+    ASSERT_EQ(0, lower->index(static_cast<IComboIndex *>(file->index())->backing_index()));
+    IFile *layers[] = {lower->get_file(0), data};
+    unique_ptr<IFileRO> reopened(open_files_ro(layers, LEN(layers)));
+    ASSERT_NE(nullptr, reopened);
+    for (auto view : {static_cast<IFileRO *>(file.get()), reopened.get()}) {
+        ASSERT_EQ(block, view->pread(readback, block, vsize - block));
+        EXPECT_EQ(0, memcmp(buf, readback, block));
+    }
+    SegmentMapping m;
+    EXPECT_EQ(0u, file->index()->lookup({vsize / ALIGNMENT, 3 * block / ALIGNMENT}, &m, 1));
+    auto sealed = file->get_file(0);
+    ALIGNED_MEM4K(trailer, HeaderTrailer::SPACE);
+    auto tht = verify_ht(sealed, trailer, true);
+    ASSERT_NE(nullptr, tht);
+    vector<SegmentMapping> sealed_idx(tht->index_size);
+    ASSERT_EQ((ssize_t)(sealed_idx.size() * sizeof(SegmentMapping)),
+              sealed->pread(sealed_idx.data(), sealed_idx.size() * sizeof(SegmentMapping),
+                            tht->index_offset));
+    for (const auto &rec : sealed_idx)
+        EXPECT_LE(rec.end(), vsize / ALIGNMENT);
+}
+#endif
+
+TEST_F(RestackTest, write_only_index_log) {
+    for (auto type : {RWType::Append, RWType::Hybrid}) {
+        SCOPED_TRACE(rw_type_name(type));
+        ASSERT_NO_FATAL_FAILURE(stack(type, O_WRONLY));
+        do_io(file.get(), {0, 8, 0x22});
+        do_io(file.get(), {8, 8, 0x33});
+        ASSERT_NO_FATAL_FAILURE(restack_and_verify());
+
+        auto sealed = file->get_file(0);
+        ALIGNED_MEM4K(trailer, HeaderTrailer::SPACE);
+        auto ht = verify_ht(sealed, trailer, true);
+        ASSERT_NE(nullptr, ht);
+        ASSERT_EQ(1u, ht->index_size + 0); // the two writes coalesce
+        SegmentMapping mappings[ALIGNMENT / sizeof(SegmentMapping)];
+        ASSERT_EQ((ssize_t)ALIGNMENT, sealed->pread(mappings, ALIGNMENT, ht->index_offset));
+        EXPECT_EQ(0, mappings[0].tag);
+        auto bytes = reinterpret_cast<const char *>(mappings);
+        for (size_t i = sizeof(SegmentMapping); i < ALIGNMENT; ++i)
+            EXPECT_EQ(0, bytes[i]);
+    }
+}
+
+TEST_F(RestackTest, seal_and_callback_failures) {
+    auto fail = [] {
+        errno = ECANCELED;
+        return -1;
+    };
+    for (auto type : {RWType::Sparse, RWType::Hybrid, RWType::Append}) {
+        SCOPED_TRACE(rw_type_name(type));
+        ASSERT_NO_FATAL_FAILURE(stack(type));
+        do_io(file.get(), {0, 8, 0x22});
+        auto eof = data->lseek(0, SEEK_END);
+        for (auto size : {ALIGNMENT, HeaderTrailer::SPACE}) {
+            data->short_size = size;
+            data->short_writes = 1;
+            ASSERT_EQ(-1, file->restack(next.get()));
+            EXPECT_EQ(EIO, errno);
+            ASSERT_EQ(eof, data->lseek(0, SEEK_END));
+        }
+        ASSERT_EQ(-1, file->restack(next.get(), fail));
+        EXPECT_EQ(ECANCELED, errno);
+        auto tail = type == RWType::Sparse ? 0 : ALIGNMENT + HeaderTrailer::SPACE;
+        EXPECT_EQ(eof + tail, data->lseek(0, SEEK_END));
+        do_io(file.get(), {8, 8, 0x33});
+        ASSERT_NO_FATAL_FAILURE(restack_and_verify());
+        errno = 0;
+        EXPECT_EQ(-1, next->pwrite(buf, ALIGNMENT, 0));
+        EXPECT_EQ(EBADF, errno);
+        errno = 0;
+        EXPECT_EQ(-1, next->pread(buf, ALIGNMENT, 0));
+        EXPECT_EQ(EBADF, errno);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Append));
+    do_io(file.get(), {0, 8, 0x22});
+    data->short_writes = 1;
+    data->fail_truncate = true;
+    ASSERT_EQ(-1, file->restack(next.get()));
+    EXPECT_EQ(EUCLEAN, errno);
+    data->fail_truncate = false;
+    errno = 0;
+    EXPECT_EQ(-1, file->pwrite(buf, ALIGNMENT, 0));
+    EXPECT_EQ(EUCLEAN, errno);
+    errno = 0;
+    EXPECT_EQ(-1, file->restack(next.get()));
+    EXPECT_EQ(EUCLEAN, errno);
+
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Sparse));
+    errno = 0;
+    ASSERT_EQ(-1, file->restack(upper.get()));
+    EXPECT_EQ(EINVAL, errno);
+
+    data->fail_truncate = true;
+    ASSERT_EQ(-1, file->restack(next.get(), fail));
+    EXPECT_EQ(EUCLEAN, errno);
+    data->fail_truncate = false;
+    errno = 0;
+    EXPECT_EQ(-1, file->resize(2 * vsize, false));
+    EXPECT_EQ(EUCLEAN, errno);
+
+    unique_ptr<IFileRW> healthy(stack_files(next.get(), lower.get(), false, false));
+    ASSERT_NE(nullptr, healthy);
+    errno = 0;
+    EXPECT_EQ(-1, healthy->restack(file.get()));
+    EXPECT_EQ(EUCLEAN, errno);
+}
+
+TEST_F(RestackTest, interrupted_restack) {
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Append));
+    do_io(file.get(), {0, 8, 0x22});
+    auto eof = data->lseek(0, SEEK_END);
+    {
+        auto &lock = static_cast<LSMTFile *>(next.get())->m_lsmt_rwlock;
+        photon::scoped_rwlock reader(lock, photon::RLOCK);
+        ASSERT_TRUE(reader.locked());
+        auto waiter = photon::thread_create11([&] {
+            EXPECT_EQ(-1, file->restack(next.get()));
+            EXPECT_EQ(EINTR, errno);
+        });
+        auto join = photon::thread_enable_join(waiter);
+        photon::thread_yield_to(waiter);
+        EXPECT_EQ(photon::SLEEPING, photon::thread_stat(waiter));
+        photon::thread_interrupt(waiter);
+        photon::thread_join(join);
+    }
+    EXPECT_EQ(eof, data->lseek(0, SEEK_END));
+    EXPECT_EQ(0u, next->index()->size());
+    verify(file.get());
+    restack_and_verify();
+}
+
+TEST_F(RestackTest, nonempty_upper) {
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Append));
+    do_io(next.get(), {0, 8, 0x22});
+    unique_ptr<IFileRW> empty(create_file_rw());
+    unique_ptr<IFileRW> stacked(stack_files(empty.get(), lower.get(), false, false));
+    ASSERT_NE(nullptr, stacked);
+    ASSERT_EQ(0u, stacked->index()->size());
+    auto eof = data->lseek(0, SEEK_END);
+    for (auto candidate : {next.get(), stacked.get()}) {
+        errno = 0;
+        ASSERT_EQ(-1, file->restack(candidate));
+        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(eof, data->lseek(0, SEEK_END));
+    }
+}
+
+TEST_F(RestackTest, grow_before_restack) {
+    vsize = 8 * ALIGNMENT4K;
+    ASSERT_NO_FATAL_FAILURE(stack(RWType::Append));
+    ASSERT_EQ(0, next->set_append_only(true));
+    ASSERT_EQ(0, file->resize(2 * vsize, false));
+    ASSERT_NO_FATAL_FAILURE(restack_and_verify());
+
+    // Append-only writes must use EOF, not the replacement's cached append position.
+    auto replacement = next->get_file(0);
+    ASSERT_EQ(0, replacement->ftruncate(HeaderTrailer::SPACE + ALIGNMENT4K));
+    do_io(file.get(), {64, 8, 0x33});
+    EXPECT_EQ((off_t)(HeaderTrailer::SPACE + 2 * ALIGNMENT4K), replacement->lseek(0, SEEK_END));
+    verify(file.get());
+    unique_ptr<IFileRW> reopened(open_file_rw());
+    ASSERT_NE(nullptr, reopened);
+    struct stat st;
+    ASSERT_EQ(0, reopened->fstat(&st));
+    EXPECT_EQ((off_t)(2 * vsize), st.st_size);
+}
+
+TEST_F(HybridFileTest, close_seal_write_error_retry) {
+    auto data = new FaultyIndexFile(lfs->open(fndata, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+    LayerInfo info(data, lfs->open(fnindex, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+    info.rw_type = RWType::Hybrid;
+    info.virtual_size = MAX_IMAGE_SIZE;
+    unique_ptr<IFileRW> file(LSMT::create_file_rw(info, true));
+    ASSERT_NE(nullptr, file);
+    do_io(file.get(), {0, 8, 0x22});
+
+    IFileRO *ro = nullptr;
+    auto eof = data->lseek(0, SEEK_END);
+    for (auto size : {0u, ALIGNMENT, HeaderTrailer::SPACE}) {
+        data->fail_seek = size == 0;
+        data->short_size = size;
+        data->short_writes = size != 0;
+        ASSERT_EQ(-1, file->close_seal(&ro));
+        EXPECT_EQ(size ? EIO : ESPIPE, errno);
+        ASSERT_EQ(nullptr, ro);
+        data->fail_seek = false;
+        ASSERT_EQ(eof, data->lseek(0, SEEK_END));
+    }
+    do_io(file.get(), {8, 8, 0x33});
+    ASSERT_EQ(0, file->close_seal(&ro));
+    unique_ptr<IFileRO> guard(ro);
+    ASSERT_NE(nullptr, ro);
+    ALIGNED_MEM4K(trailer, HeaderTrailer::SPACE);
+    auto ht = verify_ht(data, trailer, true);
+    ASSERT_NE(nullptr, ht);
+    EXPECT_EQ(1u, ht->index_size + 0);
+    verify(ro);
+}
+
+TEST_F(HybridFileTest, stacked_close_seal) {
+    int deleted = 0;
+    auto data =
+        new CountingDeleteFile(lfs->open(fndata, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU), &deleted);
+    LayerInfo info(data, lfs->open(fnindex, O_RDWR | O_CREAT | O_TRUNC, S_IRWXU));
+    info.virtual_size = vsize;
+    unique_ptr<IFileRW> base(LSMT::create_file_rw(info, true));
+    ASSERT_NE(nullptr, base);
+    IFileRO *lower = nullptr;
+    ASSERT_EQ(0, base->close_seal(&lower));
+    ASSERT_NE(nullptr, lower);
+    unique_ptr<IFileRW> file(stack_files(create_file_rw(RWType::Hybrid), lower, true, false));
+    ASSERT_NE(nullptr, file);
+    do_io(file.get(), {0, 8, 0x22});
+    IFileRO *ro = nullptr;
+    ASSERT_EQ(0, file->close_seal(&ro));
+    unique_ptr<IFileRO> guard(ro);
+    ASSERT_NE(nullptr, ro);
+    file.reset();
+    EXPECT_EQ(1, deleted);
+    verify(ro);
+}
 
 // stack_files() hands the index log, together with its group-commit buffer and the
 // ownership of the index file, from the upper layer to the stacked file
@@ -2402,6 +2721,15 @@ TEST_F(FileTest2, reject_io_after_close_seal) {
 
     errno = 0;
     EXPECT_EQ(-1, file->pread(buf, sizeof(buf), 0));
+    EXPECT_EQ(EBADF, errno);
+
+    errno = 0;
+    EXPECT_EQ(-1, file->close_seal());
+    EXPECT_EQ(EBADF, errno);
+    unique_ptr<IFileRW> next(create_file_rw());
+    ASSERT_NE(nullptr, next);
+    errno = 0;
+    EXPECT_EQ(-1, file->restack(next.get()));
     EXPECT_EQ(EBADF, errno);
 
     delete file;
