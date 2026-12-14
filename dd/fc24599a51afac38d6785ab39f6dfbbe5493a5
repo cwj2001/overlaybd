@@ -1,0 +1,21 @@
+src/overlaybd/lsmt/file.cpp
+  s_634dd0012a9765::t_b7dc48b609ce3d 388-398,837,1279-1305,1309-1352,1354-1367,1370-1371,1377-1392,1397,1448-1452,1454-1457,1460-1461,1475,1488-1489,1497-1500,1502-1503,1505-1508,1510-1520,1523,1824-1825,1828,1831-1832,2326-2327,2329-2330,2332
+src/overlaybd/lsmt/test/test.cpp
+  s_634dd0012a9765::t_761743fa03e486 714-715,717,722,858-1074,2315
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ddfc24599a51afac38d6785ab39f6dfbbe5493a5",
+  "prompts": {},
+  "sessions": {
+    "s_634dd0012a9765": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "f4a94a0d-10be-4f13-b84f-3e0490deb592",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
