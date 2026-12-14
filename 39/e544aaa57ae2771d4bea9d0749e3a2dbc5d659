@@ -1,0 +1,75 @@
+src/ublk/ublk_device.cpp
+  s_9a355940bbf909::t_80311eb62ad5b5 1019
+  s_09b7552e9c6407::t_ce78dd03933168 859-862
+  s_deb7ee0e7124eb::t_0a8d5b4997ee4a 125,398,401,1073
+  s_b46e68f9c35b43::t_c205a729165ae6 341,351,355-390,550,563,616,618-619,635-636,639,655-661,812,828-829,831-837,839-851,853-858,863-866,1014-1018,1020-1058,1074,1091-1095
+src/ublk/test/snapshot_e2e.py
+  s_deb7ee0e7124eb::t_8a4ff07b3e6265 1-161,165-182,184-262,266-273,278-297
+  s_b46e68f9c35b43::t_39e19c3464d8db 162-164,183,263-265,274-277
+src/ublk/test/ublk_dispatch_test.cpp
+  s_deb7ee0e7124eb::t_b8ce6fc1b5bb27 23,31,166,205,220-222,227-228,235-236,242,249,252,267,277,282-283,285,293,297,299,307,309-310,313,318-422,542-565,588,593-596,667-701
+  s_deb7ee0e7124eb::t_0a8d5b4997ee4a 219,234,246,271,290,306
+  s_b46e68f9c35b43::t_02c48edc23c151 702
+.github/workflows/cmake.yml
+  s_b46e68f9c35b43::t_aea7a5671de9a9 421-503
+docs/live-snapshot.md
+  s_b46e68f9c35b43::t_3cb3432e807df9 7-8,45-71,110-111
+docs/live-snapshot_zh.md
+  s_b46e68f9c35b43::t_13d7054aafe715 7-8,45-71,108-109
+src/image_file.cpp
+  s_b46e68f9c35b43::t_91ea39d5ff0828 315,322-323,325,329,335,929,932,935,1154,1181,1190-1192,1219,1222-1224,1226-1237,1272
+src/image_file.h
+  s_b46e68f9c35b43::t_bfb1b0712a2437 147-148
+src/ublk/config_patch.cpp
+  s_b46e68f9c35b43::t_7a272c3cf4db3b 38,40-44,47,53,55-59,63,89-95
+src/ublk/config_patch.h
+  s_b46e68f9c35b43::t_186ce7e18c5474 28,36-38
+src/ublk/ublk_device.h
+  s_b46e68f9c35b43::t_880011af800bb5 28,79-103,138-139,141,143-144,147-148,150-152,157-164,166-172,174-176,179,185,197-222,228,237-242,244,248-283,318,331-334,379
+src/ublk/ublkd_main.cpp
+  s_b46e68f9c35b43::t_53022af89a6a49 57,60,143-144,188-189,202-203,234,243,328-361,436,438-439,444-451,464,474,476-478,502,649
+src/ublk/ublkd_protocol.cpp
+  s_b46e68f9c35b43::t_b320fb3e566a63 18,106-132
+src/ublk/ublkd_protocol.h
+  s_b46e68f9c35b43::t_29cc43642e5aa0 40,71-79
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "39e544aaa57ae2771d4bea9d0749e3a2dbc5d659",
+  "prompts": {},
+  "sessions": {
+    "s_09b7552e9c6407": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "719881bf-1d42-4657-a6ee-dbbe7db17852",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_9a355940bbf909": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "4b27af25-61e4-4e0f-ba3a-c597a65400d6",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_b46e68f9c35b43": {
+      "agent_id": {
+        "tool": "antigravity",
+        "id": "cdc45a48-1d4d-46f1-aa8e-45c59b4d4f4b",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    },
+    "s_deb7ee0e7124eb": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "e081919b-5e47-4387-9ed2-3784bd6057d6",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "cwj2001 <74065082+cwj2001@users.noreply.github.com>"
+    }
+  }
+}
